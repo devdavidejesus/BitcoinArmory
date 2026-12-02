@@ -1,0 +1,32 @@
+name: CI (Apple Silicon)
+
+# The same build and tests as ci.yml, on macOS Apple Silicon. Kept apart from
+# ci.yml because GitHub's macOS arm64 runners can be short of capacity: jobs
+# that found none have been cancelled after about 15 minutes without having
+# run, and here that doesn't fail the main CI. Re-run it when that happens.
+
+on:
+  push:
+    # tags-ignore alone would leave branch pushes out too
+    branches:
+      - '**'
+    tags-ignore:
+      - '**'
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build-test:
+    name: macOS, Apple Silicon
+    uses: ./.github/workflows/build-test.yml
+    with:
+      os: macos-15
+      cc: clang
+      cxx: clang++

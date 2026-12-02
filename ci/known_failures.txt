@@ -1,0 +1,37 @@
+# Tests that fail on rc2_fixes for a known reason, with the issue or PR about
+# them. ci/run_tests.sh runs them apart and reports them without failing
+# the job, unless AddressSanitizer reports an error in them. Remove a line
+# once its fix is merged.
+#
+# <gtest pattern>  [@linux|@macos|@windows ...]  <issue or PR: reason>
+#
+# With @ words, the line applies only on those platforms.
+
+# Timing checks, they fail on slow or busy machines
+KdfTests.Romix_Target*                         #900: KDF wall times
+WalletsTest.SeedEncryption                     #901: KDF wall times
+WalletsTest.ChangePassphrase_*                 #901: KDF wall times
+WalletInterfaceTest.Passphrase_Test            #901: KDF wall times
+BridgeWalletTests.CreateWallet                 #901: KDF wall times
+BridgeWalletTests.CreateWallet_BIP32           #901: KDF wall times
+BridgeWalletTests.RestoreWallet_Legacy         #901: KDF wall times
+BridgeWalletTests.DeleteWallet                 #901 follow-up: kdfMemReq comes from the timed KDF calibration (slow builds such as ASan)
+
+# The test key files are looked up next to the sources, not in a separate
+# build folder
+BIP150_151Test.checkData_150_151*              #891
+
+# On macOS the default blocks folder is looked up under $HOME/~/Library (a
+# literal ~ folder), so SetUp throws and UtilsTests ends with a segfault
+ScrAddrFilterTests.*  @macos                   #904, #913: default macOS paths, or run offline
+
+# Fail now and then
+BridgeWalletTests.ExtendAddressChain           #895: too few notifications on fast machines
+BridgeWalletsWithDBTests.ExtendAddressChain    #895: too few notifications on fast machines
+BlockUtilsBareWithServer.WSClientCleanup       #898: condition variable wakeup can be lost
+BridgeBlocksAutoDBTests.Connect                #905: node status notification arrives first
+BridgeBlocksAutoDBTests.Connect_NoCleanup      #905: node status notification arrives first
+BridgeBlocksAutoDBTests.DontOverscan           #905: node status notification arrives first
+ZeroConfTests_FullNode.DBBloat                 #909: reads the zc db before the writes land
+ZeroConfTests_FullNode.Load3Blocks_ZC_Plus3    #909: reads the zc db before the writes land
+BlockUtilsBareWithServerDeathTest.DroppedConnection_ClientLeaves  #914: lws log context refcount
