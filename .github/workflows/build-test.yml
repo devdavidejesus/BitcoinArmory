@@ -1,0 +1,134 @@
+name: Build and test
+
+# Builds ArmoryDB, CppBridge and the unit tests on one runner and runs the
+# gtest suites with ci/run_tests.sh. Called by ci.yml and ci-apple-silicon.yml.
+
+on:
+  workflow_call:
+    inputs:
+      os:
+        type: string
+        required: true
+      cc:
+        type: string
+        required: true
+      cxx:
+        type: string
+        required: true
+      sanitizers:
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  # dependencies built from source, pinned to the commit
+  LIBBTC_COMMIT: 07933995eb5010a016c75fb703a66023116013a3
+  LWS_TAG: v4.5.8
+  LWS_COMMIT: fbb0baf6af9c4324f0f1591734c78b0089b599d4
+  # LMDB 0.9 on macOS: Homebrew's lmdb is 1.x (#870)
+  LMDB_TAG: LMDB_0.9.36
+  LMDB_COMMIT: 028f61b6832032174f893484719ed4848d8d60db
+
+jobs:
+  build-test:
+    name: build and test
+    runs-on: ${{ inputs.os }}
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: BitcoinArmory
+          persist-credentials: false
+
+      - name: Install packages (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential autoconf automake libtool pkg-config cmake clang libclang-rt-dev \
+            capnproto libcapnp-dev liblmdb-dev libgtest-dev
+
+      - name: Install packages (macOS)
+        if: runner.os == 'macOS'
+        env:
+          # Homebrew no longer builds new bottles for Intel macOS: keep the
+          # runner's formula index and installed versions, rather than moving to
+          # newer ones that would have to be built from source (harmless on
+          # Apple Silicon, where the bottles are still built)
+          HOMEBREW_NO_AUTO_UPDATE: 1
+          HOMEBREW_NO_INSTALL_UPGRADE: 1
+        run: brew install autoconf automake libtool pkgconf cmake capnp googletest
+
+      - name: Build libbtc, libwebsockets (and LMDB 0.9 on macOS)
+        env:
+          CC: ${{ inputs.cc }}
+          CXX: ${{ inputs.cxx }}
+        run: |
+          set -euo pipefail
+          jobs="$(getconf _NPROCESSORS_ONLN)"
+          git init -q libbtc
+          git -C libbtc fetch -q --depth 1 https://github.com/libbtc/libbtc "${LIBBTC_COMMIT}"
+          git -C libbtc checkout -q FETCH_HEAD
+          (cd libbtc && sh autogen.sh > /dev/null \
+            && CFLAGS="-fPIC -g" ./configure -q --disable-wallet --disable-tools --disable-net --disable-shared \
+            && make -s -j"${jobs}")
+          git clone -q --depth 1 --branch "${LWS_TAG}" https://github.com/warmcat/libwebsockets
+          test "$(git -C libwebsockets rev-parse HEAD)" = "${LWS_COMMIT}"
+          cmake -S libwebsockets -B libwebsockets/build -DLWS_WITH_SSL=OFF -DLWS_WITHOUT_TESTAPPS=ON > /dev/null
+          cmake --build libwebsockets/build -j"${jobs}" > /dev/null
+          if [ "${RUNNER_OS}" = macOS ]; then
+            git clone -q --depth 1 --branch "${LMDB_TAG}" https://github.com/LMDB/lmdb
+            test "$(git -C lmdb rev-parse HEAD)" = "${LMDB_COMMIT}"
+            make -s -C lmdb/libraries/liblmdb liblmdb.a
+          fi
+
+      - name: Configure
+        env:
+          CC: ${{ inputs.cc }}
+          CXX: ${{ inputs.cxx }}
+        run: |
+          set -euo pipefail
+          cd BitcoinArmory
+          sh autogen.sh > /dev/null
+          mkdir build
+          cd build
+          flags=()
+          cppflags=""
+          ldflags=""
+          if [ "${RUNNER_OS}" = macOS ]; then
+            lmdb="${GITHUB_WORKSPACE}/lmdb/libraries/liblmdb"
+            cppflags="-I${lmdb} -I$(brew --prefix)/include"
+            ldflags="-L${lmdb} -L$(brew --prefix)/lib"
+          fi
+          if [ "${{ inputs.sanitizers }}" = true ]; then
+            # adds -fsanitize=address to CFLAGS and CXXFLAGS
+            flags+=(--with-asan)
+          fi
+          ../configure --enable-tests \
+            --with-own-libbtc="${GITHUB_WORKSPACE}/libbtc" \
+            --with-own-lws="${GITHUB_WORKSPACE}/libwebsockets/build" \
+            CPPFLAGS="${cppflags}" LDFLAGS="${ldflags}" ${flags[@]+"${flags[@]}"}
+
+      - name: Build
+        run: make -C BitcoinArmory/build -j"$(getconf _NPROCESSORS_ONLN)"
+
+      - name: Run the test suites
+        env:
+          TEST_LOG_DIR: ${{ github.workspace }}/test-logs
+          TEST_TIME_LIMIT: 1800
+          # nine BridgeTests patterns that all hang must still fit in the job
+          KNOWN_TIME_LIMIT: 300
+          ASAN_OPTIONS: detect_leaks=0
+        run: bash BitcoinArmory/ci/run_tests.sh BitcoinArmory/build/cppForSwig/gtest
+
+      - name: Keep the test logs
+        # also when the job passes: the known failures' logs are only there
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-logs-${{ inputs.os }}-${{ inputs.cc }}${{ inputs.sanitizers && '-asan' || '' }}
+          path: test-logs
+          if-no-files-found: ignore
+          retention-days: 7
