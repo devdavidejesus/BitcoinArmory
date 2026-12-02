@@ -1,0 +1,69 @@
+name: CI
+
+# Builds ArmoryDB, CppBridge and the unit tests, and runs the gtest suites on
+# Linux (gcc, clang, and clang with ASan) and on macOS (Intel), through
+# build-test.yml. Apple Silicon runs in ci-apple-silicon.yml, apart, since
+# GitHub's macOS arm64 runners can be short of capacity and a job that never
+# gets a runner would fail this one. Tests listed in ci/known_failures.txt run
+# apart and don't fail the job, unless AddressSanitizer reports an error in
+# them; each line points at the issue or PR about it.
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  python:
+    name: Python syntax
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Compile every Python file (extras and samplemodules hold old Python 2 scripts)
+        run: |
+          set -o pipefail
+          git ls-files -z '*.py' ':!:extras/*' ':!:samplemodules/*' \
+            | xargs -0 -r python3 -m py_compile
+
+  build-test:
+    name: ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux, gcc
+            os: ubuntu-24.04
+            cc: gcc
+            cxx: g++
+            sanitizers: false
+          - name: Linux, clang
+            os: ubuntu-24.04
+            cc: clang
+            cxx: clang++
+            sanitizers: false
+          - name: Linux, clang, ASan
+            os: ubuntu-24.04
+            cc: clang
+            cxx: clang++
+            sanitizers: true
+          - name: macOS, Intel
+            os: macos-15-intel
+            cc: clang
+            cxx: clang++
+            sanitizers: false
+    uses: ./.github/workflows/build-test.yml
+    with:
+      os: ${{ matrix.os }}
+      cc: ${{ matrix.cc }}
+      cxx: ${{ matrix.cxx }}
+      sanitizers: ${{ matrix.sanitizers }}
