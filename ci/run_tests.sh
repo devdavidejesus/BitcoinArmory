@@ -3,11 +3,12 @@
 #
 #   ci/run_tests.sh <folder with the test binaries> [<suite>...]
 #
-# Without suite names it runs every *Tests binary in the folder. Each suite
-# runs from that folder, with a fresh HOME that has an empty Bitcoin Core
-# blocks folder (the ScrAddrFilter tests look for one, see #913) and a time
-# limit (TEST_TIME_LIMIT seconds, default 3600; KNOWN_TIME_LIMIT for each known
-# failure run on its own, default 900).
+# Without suite names it runs every *Tests binary in the folder (*Tests.exe on
+# Windows). Each suite runs from that folder, with a fresh HOME (and APPDATA on
+# Windows) that has an empty Bitcoin Core blocks folder (the ScrAddrFilter
+# tests look for one, see #913) and a time limit (TEST_TIME_LIMIT seconds,
+# default 3600; KNOWN_TIME_LIMIT for each known failure run on its own,
+# default 900).
 #
 # Tests that match a pattern in ci/known_failures.txt are left out of that
 # run, then run on their own: they are reported, and don't fail the job unless
@@ -25,7 +26,7 @@ mkdir -p "${logs}"
 # ${1+"$@"}: bash 3.2 (macOS) takes an empty "$@" as unbound under set -u
 suites=(${1+"$@"})
 if [[ ${#suites[@]} -eq 0 ]]; then
-  for f in "${dir}"/*Tests; do
+  for f in "${dir}"/*Tests "${dir}"/*Tests.exe; do
     [[ -f "${f}" && -x "${f}" ]] && suites+=("$(basename "${f}")")
   done
 fi
@@ -50,11 +51,20 @@ done < "${here}/known_failures.txt"
 exclude="$(IFS=:; echo "${known[*]+${known[*]}}")"
 
 run_suite() { # <suite> <log> <time limit> <gtest filter>
-  local suite="$1" log="$2" seconds="$3" filter="$4" home rc
+  local suite="$1" log="$2" seconds="$3" filter="$4" home rc appdata=""
   home="$(mktemp -d)" || return 1
-  mkdir -p "${home}/.bitcoin/blocks" "${home}/Library/Application Support/Bitcoin/blocks"
-  (cd "${dir}" && HOME="${home}" perl -e 'alarm shift @ARGV; exec @ARGV or exit 127' \
-    "${seconds}" "./${suite}" "--gtest_filter=${filter}") > "${log}" 2>&1
+  mkdir -p "${home}/.bitcoin/blocks" "${home}/Library/Application Support/Bitcoin/blocks" \
+    "${home}/Bitcoin/blocks"
+  # on Windows (MSYS2) the default folders hang off APPDATA, in Windows form
+  if command -v cygpath > /dev/null; then
+    appdata="$(cygpath -w "${home}")" || { echo "cygpath failed" > "${log}"; rm -rf "${home}"; return 1; }
+  fi
+  (
+    cd "${dir}" || exit 1
+    [[ -z "${appdata}" ]] || export APPDATA="${appdata}"
+    HOME="${home}" perl -e 'alarm shift @ARGV; exec @ARGV or exit 127' \
+      "${seconds}" "./${suite}" "--gtest_filter=${filter}"
+  ) > "${log}" 2>&1
   rc=$?
   rm -rf "${home}"
   return ${rc}
@@ -76,7 +86,8 @@ for suite in "${suites[@]}"; do
   run_suite "${suite}" "${log}" "${limit}" "*${exclude:+-${exclude}}"
   rc=$?
   passed="$(grep -m1 -oE '^\[  PASSED  \] [0-9]+' "${log}" | grep -oE '[0-9]+$')"
-  fails="$(grep -E '^\[  FAILED  \] [A-Za-z_0-9]+\.[A-Za-z_0-9/]+$' "${log}" | sed 's/^\[  FAILED  \] //' | sort -u | tr '\n' ' ')"
+  # tr: the logs have CRLF line ends on Windows
+  fails="$(tr -d '\r' < "${log}" | grep -E '^\[  FAILED  \] [A-Za-z_0-9]+\.[A-Za-z_0-9/]+$' | sed 's/^\[  FAILED  \] //' | sort -u | tr '\n' ' ')"
   if [[ ${rc} -ne 0 || -z "${passed}" || "${passed}" -eq 0 ]]; then
     failed=1
     if [[ ${rc} -eq 142 ]]; then
