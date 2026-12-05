@@ -1,0 +1,141 @@
+name: CI (Windows)
+
+# Builds ArmoryDB, CppBridge and the unit tests on Windows the way
+# build_instructions/windows/Windows_build_notes.md does (MSYS2 MINGW64, gcc,
+# CMake and Ninja, the dependencies built from source), and runs the gtest
+# suites with ci/run_tests.sh.
+
+on:
+  push:
+    # tags-ignore alone would leave branch pushes out too
+    branches:
+      - '**'
+    tags-ignore:
+      - '**'
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  # dependencies built from source, pinned to the commit; libwebsockets, LMDB
+  # and Cap'n Proto at the versions the Windows build notes give
+  LIBBTC_COMMIT: 07933995eb5010a016c75fb703a66023116013a3
+  LWS_TAG: v4.3.3
+  LWS_COMMIT: 4415e84c095857629863804e941b9e1c2e9347ef
+  # the notes build LMDB from mdb.master
+  LMDB_COMMIT: 74dd6c3ec648c31857fe0a100f11c2a34619e2d7
+  CAPNP_TAG: v1.5.0
+  CAPNP_COMMIT: 373e61ec89e2359f1c362e9b2eadc552f4779306
+  GTEST_TAG: v1.17.0
+  GTEST_COMMIT: 52eb8108c5bdec04579160ae17225d66034bd723
+
+jobs:
+  build-test:
+    name: Windows, MSYS2 MINGW64
+    runs-on: windows-2025
+    timeout-minutes: 180
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - name: Keep LF line endings in the checkout (the scripts run in bash)
+        shell: pwsh
+        run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: BitcoinArmory
+          persist-credentials: false
+
+      - uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c # v2.34.0
+        with:
+          # MINGW64, as in the Windows build notes. setup-msys2 calls it
+          # deprecated in favour of UCRT64; moving would change the C runtime
+          # the binaries are built against, so it waits for the build notes
+          msystem: MINGW64
+          suppress-deprecation-warnings: msystem-mingw64
+          update: true
+          install: >-
+            git make autoconf automake libtool perl
+            mingw-w64-x86_64-gcc mingw-w64-x86_64-cmake mingw-w64-x86_64-ninja
+
+      - name: Build libbtc, libwebsockets, LMDB, Cap'n Proto and googletest
+        run: |
+          set -euo pipefail
+          jobs="$(nproc)"
+          git init -q libbtc
+          git -C libbtc fetch -q --depth 1 https://github.com/libbtc/libbtc "${LIBBTC_COMMIT}"
+          git -C libbtc checkout -q FETCH_HEAD
+          (cd libbtc && sh autogen.sh > /dev/null \
+            && ./configure -q --disable-wallet --disable-tools --disable-net --disable-shared \
+            && make -s -j"${jobs}")
+          git clone -q --depth 1 --branch "${LWS_TAG}" https://github.com/warmcat/libwebsockets
+          test "$(git -C libwebsockets rev-parse HEAD)" = "${LWS_COMMIT}"
+          # v4.3.3 asks for CMake 2.8.12, which CMake 4 refuses without this
+          cmake -S libwebsockets -B libwebsockets/build -G Ninja \
+            -DLWS_WITH_SSL=OFF -DLWS_WITHOUT_TESTAPPS=ON -DDISABLE_WERROR=ON \
+            -DCMAKE_POLICY_VERSION_MINIMUM=3.5 > /dev/null
+          ninja --quiet -C libwebsockets/build
+          git init -q lmdb
+          git -C lmdb fetch -q --depth 1 https://github.com/LMDB/lmdb "${LMDB_COMMIT}"
+          git -C lmdb checkout -q FETCH_HEAD
+          make -s -C lmdb/libraries/liblmdb liblmdb.a
+          git clone -q --depth 1 --branch "${CAPNP_TAG}" https://github.com/capnproto/capnproto
+          test "$(git -C capnproto rev-parse HEAD)" = "${CAPNP_COMMIT}"
+          cmake -S capnproto -B capnproto/build -G Ninja -DBUILD_TESTING=OFF > /dev/null
+          ninja --quiet -C capnproto/build
+          # googletest builds static libraries by default, which Armory's
+          # --static link on MinGW needs
+          git clone -q --depth 1 --branch "${GTEST_TAG}" https://github.com/google/googletest
+          test "$(git -C googletest rev-parse HEAD)" = "${GTEST_COMMIT}"
+          cmake -S googletest -B googletest/build -G Ninja \
+            -DCMAKE_INSTALL_PREFIX="$(cygpath -m "${PWD}/gtest")" > /dev/null
+          ninja --quiet -C googletest/build install
+
+      - name: Configure
+        run: |
+          set -euo pipefail
+          deps="$(cygpath -m "${PWD}")"
+          # googletest is static here, so the check for libgtest_main.dll gets
+          # the static library instead
+          cmake -S BitcoinArmory -B BitcoinArmory/build -G Ninja \
+            -DTHIRD_PARTY_PATH="${deps}" -DENABLE_TESTS=ON \
+            -DGTEST_LIB="${deps}/gtest/lib/libgtest_main.a" \
+            -DCMAKE_CXX_FLAGS="-I${deps}/gtest/include" \
+            -DCMAKE_EXE_LINKER_FLAGS="-L${deps}/gtest/lib"
+
+      - name: Build
+        run: ninja -C BitcoinArmory/build
+
+      - name: Put the test data where the tests look for it
+        # the tests read ../reorgTest and input_files/ from the folder they run
+        # in; the autotools build links them in (configure.ac), CMake doesn't
+        run: |
+          set -euo pipefail
+          cp -r BitcoinArmory/cppForSwig/reorgTest BitcoinArmory/reorgTest
+          mkdir -p BitcoinArmory/build/input_files
+          cp BitcoinArmory/cppForSwig/gtest/input_files/legacy.wallet BitcoinArmory/build/input_files/
+
+      - name: Run the test suites
+        env:
+          # shorter than on Linux and macOS, so that a test that hangs here
+          # leaves time for the others within the job's 180 minutes
+          TEST_TIME_LIMIT: 900
+          KNOWN_TIME_LIMIT: 300
+        run: TEST_LOG_DIR="${PWD}/test-logs" bash BitcoinArmory/ci/run_tests.sh BitcoinArmory/build
+
+      - name: Keep the test logs
+        # also when the job passes: the known failures' logs are only there
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-logs-windows
+          path: test-logs
+          if-no-files-found: ignore
+          retention-days: 7
