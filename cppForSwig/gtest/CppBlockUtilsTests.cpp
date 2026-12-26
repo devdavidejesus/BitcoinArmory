@@ -35,6 +35,8 @@
 #include <Utils/BIP15x_Handshake.h>
 #include <Network/SocketWritePayload.h>
 #include <BlockchainDatabase/BlockchainData.h>
+#include <BlockchainDatabase/BlockDataMap.h>
+#include <BlockchainDatabase/ScrAddrFilter.h>
 #include <ZeroConf/Parser.h>
 #include <ZeroConf/Notifications.h>
 #include <ZeroConf/Utils.h>
@@ -934,6 +936,39 @@ TEST_F(BlockDir, BlockFileSplitUpdate)
 
    delete clients;
    delete BDMt;
+}
+
+////////////////////////////////////////////////////////////////////////////////
+TEST_F(BlockDir, NewBlocksWhileReadingFileStats)
+{
+   //a side scan looks up the block files while the last one grows
+   std::ofstream(blk0dat_).close();
+   BlockFiles blockFiles{blkdir_ / "blocks"};
+   blockFiles.detectAllBlockFiles();
+
+   std::atomic<bool> run{true};
+   std::atomic<unsigned> missed{0};
+   std::thread reader([&]() {
+      while (run.load()) {
+         try {
+            if (blockFiles.getFileStatForID(0).path != blk0dat_) {
+               ++missed;
+            }
+         } catch (const std::range_error&) {
+            ++missed;
+         }
+      }
+   });
+
+   for (unsigned i = 1; i <= 20000; i++) {
+      std::filesystem::resize_file(blk0dat_, i);
+      blockFiles.detectNewBlockFiles();
+   }
+   run.store(false);
+   reader.join();
+
+   EXPECT_EQ(missed.load(), 0U);
+   EXPECT_EQ(blockFiles.getFileStatForID(0).size, 20000U);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -3125,6 +3160,40 @@ TEST_F(BlockUtilsBareWithZCDeathTest, Shutdown_JoinsBdmThreadBeforeCleanup)
 }
 
 ////////////////////////////////////////////////////////////////////////////////
+TEST_F(BlockUtilsBareWithZCDeathTest, HaltBdv_BeforeRegistrationBatch)
+{
+   /*
+   The bdv is halted right after it goes online, while its init thread is
+   still gathering the addresses to register. The bdm isn't started, nothing
+   else ends the registration. Ran as a death test to get out of a hang.
+   */
+   GTEST_FLAG_SET(death_test_style, "threadsafe");
+   auto body = [this]()
+   {
+      BdvClient bdv(1, theBDMt_->bdm(), std::make_shared<
+         Threading::BlockingQueue<std::shared_ptr<BDV_Notification>>>());
+      std::vector<Types::ScrAddr> addresses(100000, TestChain::scrAddrA);
+      WalletRegistrationRequest regReq("wallet1", addresses, false);
+      bdv.registerWallet(regReq);
+
+      std::promise<void> halted;
+      auto haltedFut = halted.get_future();
+      std::thread haltThr([&]()
+      {
+         bdv.startThreads();
+         bdv.haltThreads();
+         halted.set_value();
+      });
+      if (haltedFut.wait_for(10s) != std::future_status::ready) {
+         std::_Exit(2);
+      }
+      haltThr.join();
+      std::_Exit(0);
+   };
+   EXPECT_EXIT(body(), ::testing::ExitedWithCode(0), "");
+}
+
+////////////////////////////////////////////////////////////////////////////////
 class BlockUtilsBareEphemeralDeathTest : public BlockUtilsBareWithZC
 {
 public:
@@ -3248,6 +3317,83 @@ TEST_F(BlockUtilsBareEphemeralDeathTest, ReadTxOpen_DuringInit)
       //close the db before leaving: on macOS, lmdb locks are named
       //semaphores that outlive a process ending with the db open
       clients_->shutdown();
+      theBDMt_->shutdown();
+      delete clients_;
+      delete theBDMt_;
+      std::_Exit(0);
+   };
+   EXPECT_EXIT(body(), ::testing::ExitedWithCode(0), "");
+}
+
+////////////////////////////////////////////////////////////////////////////////
+TEST_F(BlockUtilsBareEphemeralDeathTest, ClientsShutdown_DuringInit)
+{
+   /*
+   The clients are shut down while the db is loading. The addresses are
+   registered by then, but the wallets are only populated once the db is
+   ready. A write tx on the headers db keeps it from getting there. The
+   wallets are processed after their client is gone, that has to work too.
+   */
+   GTEST_FLAG_SET(death_test_style, "threadsafe");
+   auto body = [this]()
+   {
+      auto bdm = theBDMt_->bdm();
+      clients_->init();
+      theBDMt_->start(Config::DBSettings::initMode());
+      for (unsigned i=0; i<100 && !iface_->databasesAreOpen(); i++) {
+         std::this_thread::sleep_for(100ms);
+      }
+      if (!iface_->databasesAreOpen()) {
+         std::_Exit(2);
+      }
+
+      auto bdvID = DBTestUtils::registerBDV(
+         clients_, Config::BitcoinSettings::getMagicBytes());
+      DBTestUtils::registerWallet(
+         clients_, bdvID, { TestChain::scrAddrA }, "wallet1", false);
+      DBTestUtils::registerWallet(
+         clients_, bdvID, { TestChain::scrAddrB }, "wallet2", false);
+      DBTestUtils::goOnline(clients_, bdvID);
+      DBTestUtils::waitOnSignal(clients_, bdvID,
+         (int)Codec::BDV::Notification::REGISTRATION_DONE);
+
+      {
+         auto tx = iface_->beginTransaction(
+            DB_SELECT::HEADERS, LMDB::Mode::ReadWrite);
+         bdm->signalStart(true);
+         for (unsigned i=0; i<100 && !bdm->isRunning(); i++) {
+            std::this_thread::sleep_for(100ms);
+         }
+         if (!bdm->isRunning()) {
+            std::_Exit(3);
+         }
+
+         auto shutdownFut = std::async(std::launch::async,
+            [this]{ clients_->shutdown(); });
+         if (shutdownFut.wait_for(10s) != std::future_status::ready) {
+            std::_Exit(4);
+         }
+         if (bdm->waitUntilReady(0ms) != BDMState::Initializing) {
+            std::_Exit(5);
+         }
+      }
+
+      //let the db load, then wait for the batches that are left
+      if (bdm->waitUntilReady(30s) != BDMState::Ready) {
+         std::_Exit(6);
+      }
+      std::promise<bool> done;
+      auto doneFut = done.get_future();
+      bdm->getScrAddrFilter()->pushAddressBatch(
+         std::make_shared<RegistrationBatch>(
+            std::vector<std::string>{"wallet3"},
+            std::vector<Types::ScrAddr>{ TestChain::scrAddrA }, false,
+            [&done](bool success){ done.set_value(success); }));
+      if (doneFut.wait_for(10s) != std::future_status::ready ||
+         !doneFut.get()) {
+         std::_Exit(7);
+      }
+
       theBDMt_->shutdown();
       delete clients_;
       delete theBDMt_;
@@ -3654,6 +3800,208 @@ TEST_F(BlockUtilsBareWithServer, WSClientCleanup_AnsweredRequest)
       release = true;
    }
    cv.notify_all();
+}
+
+////////////////////////////////////////////////////////////////////////////////
+/*
+Sits between a client and the WS server. Once cut_ is set, each frame the
+server sends goes out in 2 pieces: its first cut_ bytes, then the rest.
+*/
+class FrameCutter
+{
+private:
+   SOCKET listen_, client_, server_;
+   std::thread acceptThr_, upThr_;
+   Network::port_t port_ = 0;
+
+   static bool sendAll(SOCKET fd, const std::string& data)
+   {
+      size_t sent = 0;
+      while (sent < data.size()) {
+         auto len = ::send(fd, data.data() + sent, int(data.size() - sent), 0);
+         if (len <= 0) {
+            return false;
+         }
+         sent += len;
+      }
+      return true;
+   }
+
+   static bool readSome(SOCKET fd, std::string& data)
+   {
+      char buffer[4096];
+      auto len = ::recv(fd, buffer, sizeof(buffer), 0);
+      if (len <= 0) {
+         return false;
+      }
+      data.append(buffer, len);
+      return true;
+   }
+
+   static void hangUp(SOCKET fd)
+   {
+#ifdef _WIN32
+      ::shutdown(fd, SD_BOTH);
+#else
+      ::shutdown(fd, SHUT_RDWR);
+#endif
+   }
+
+   void clientToServer()
+   {
+      std::string data;
+      while (readSome(client_, data) && sendAll(server_, data)) {
+         data.clear();
+      }
+      hangUp(server_);
+   }
+
+   void serverToClient()
+   {
+      //the reply to the WS upgrade
+      std::string data;
+      size_t pos;
+      while ((pos = data.find("\r\n\r\n")) == std::string::npos) {
+         if (!readSome(server_, data)) {
+            return;
+         }
+      }
+      sendAll(client_, data.substr(0, pos + 4));
+      data.erase(0, pos + 4);
+
+      while (true) {
+         //servers don't mask, the header is 2 or 4 bytes for our sizes
+         size_t header = 2, len = 0;
+         if (data.size() >= 4) {
+            len = uint8_t(data[1]);
+            if (len == 126) {
+               header = 4;
+               len = uint8_t(data[2]) * 256 + uint8_t(data[3]);
+            }
+         }
+         if (data.size() < 4 || data.size() < header + len) {
+            if (!readSome(server_, data)) {
+               return;
+            }
+            continue;
+         }
+
+         auto cut = cut_.load();
+         if (cut != 0 && cut < len) {
+            ++count_;
+            sendAll(client_, data.substr(0, header + cut));
+            std::this_thread::sleep_for(50ms);
+            sendAll(client_, data.substr(header + cut, len - cut));
+         } else {
+            sendAll(client_, data.substr(0, header + len));
+         }
+         data.erase(0, header + len);
+      }
+   }
+
+public:
+   std::atomic<size_t> cut_{0}, count_{0};
+
+   FrameCutter(Network::port_t serverPort)
+   {
+      listen_ = socket(AF_INET, SOCK_STREAM, 0);
+      client_ = server_ = listen_;
+      sockaddr_in addr{};
+      addr.sin_family = AF_INET;
+      addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+      socklen_t addrLen = sizeof(addr);
+      if (::bind(listen_, (sockaddr*)&addr, addrLen) != 0 ||
+         ::listen(listen_, 1) != 0 ||
+         getsockname(listen_, (sockaddr*)&addr, &addrLen) != 0) {
+         throw std::runtime_error("can't listen");
+      }
+      port_ = ntohs(addr.sin_port);
+
+      acceptThr_ = std::thread([this, serverPort, addr]() mutable {
+         client_ = ::accept(listen_, nullptr, nullptr);
+         server_ = socket(AF_INET, SOCK_STREAM, 0);
+         addr.sin_port = htons(serverPort);
+         if (::connect(server_, (sockaddr*)&addr, sizeof(addr)) == 0) {
+            upThr_ = std::thread([this](){ clientToServer(); });
+            serverToClient();
+         }
+         hangUp(client_);
+      });
+   }
+
+   ~FrameCutter()
+   {
+      //the client is gone by now, both threads are on their way out
+      acceptThr_.join();
+      if (upThr_.joinable()) {
+         upThr_.join();
+      }
+      for (auto fd : {listen_, client_, server_}) {
+         Network::SocketPrototype::closeSocket(fd);
+      }
+   }
+
+   Network::port_t port() const { return port_; }
+};
+
+TEST_F(BlockUtilsBareWithServer, WSClient_CutPackets)
+{
+   /*
+   lws can hand over a packet in several pieces, of any size. The client has
+   to wait for the rest, whether or not the first piece has the 20 bytes that
+   the packet's size and MAC take.
+   */
+
+   //start the WS server
+   WebSocketServer::initPeerStore({
+      homedir_ / SERVER_AUTH_PEER_FILENAME, authPeersPassLbd_});
+   startWSServer(nullptr);
+
+   //start bdm
+   theBDMt_->start(Config::DBSettings::initMode());
+   ASSERT_EQ(theBDMt_->bdm()->waitUntilReady(5s), BDMState::Ready);
+
+   for (size_t cut : {1, 4, 19, 20, 21}) {
+      SCOPED_TRACE(std::format("cut at {} bytes", cut));
+      FrameCutter cutter(Config::NetworkSettings::dbPort());
+
+      auto pCallback = std::make_shared<DBTestUtils::UTCallback>();
+      auto bdvObj = AsyncClient::BlockDataViewer::getNewBDV(
+         "127.0.0.1", cutter.port(),
+         std::make_shared<NetworkPeers::ClientStore>(
+            Wallets::IO::ReadOnlyFileParams{
+               homedir_ / CLIENT_AUTH_PEER_FILENAME, authPeersPassLbd_}),
+         true, //public server
+         pCallback);
+      bdvObj->setCheckServerKeyPromptLambda(
+         [](const BinaryData&)->bool { return true; });
+      ASSERT_TRUE(bdvObj->connectToRemote());
+      bdvObj->registerWithDB(
+         Config::BitcoinSettings::getMagicBytes().toHexStr());
+      bdvObj->goOnline();
+      pCallback->waitOnNotification(DBTestUtils::UTCallback::BDMAction_Ready);
+
+      //cut everything from here on
+      cutter.cut_ = cut;
+      bool replied = true;
+      for (unsigned i = 0; i < 3 && replied; i++) {
+         auto prom = std::make_shared<std::promise<bool>>();
+         auto fut = prom->get_future();
+         bdvObj->getTxios(0,
+            [prom](ReturnMessage<std::vector<TxIOPair>> reply) {
+               try {
+                  reply.get();
+                  prom->set_value(true);
+               } catch (const ClientMessageError&) {
+                  prom->set_value(false);
+               }
+            });
+         replied =
+            fut.wait_for(5s) == std::future_status::ready && fut.get();
+      }
+      EXPECT_TRUE(replied);
+      EXPECT_GE(cutter.count_, 1U);
+   }
 }
 
 TEST_F(BlockUtilsBareWithServer, GetFeeSchedule)

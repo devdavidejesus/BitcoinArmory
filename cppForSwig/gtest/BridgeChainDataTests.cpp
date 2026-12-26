@@ -264,6 +264,11 @@ protected:
       //the db goes away, comes back on the same blocks, the bridge
       //reconnects to it
       dropDb();
+      bringDbBack(clearMempool);
+   }
+
+   void bringDbBack(bool clearMempool)
+   {
       theBDMt_->shutdown();
       delete theBDMt_;
 
@@ -1431,6 +1436,60 @@ TEST_F(BridgeChainDataTests, TxIOCachePurge_DropBDV)
    std::pair<bool, std::string> feeStatus;
    ASSERT_NO_THROW(feeStatus = getFeeForMaxValStatus(csId, 1.0f));
    EXPECT_TRUE(feeStatus.first) << feeStatus.second;
+}
+
+TEST_F(BridgeChainDataTests, DbGoneDuringUpdate)
+{
+   /*
+   The db goes away while the bridge waits on it to update the wallets. The
+   client is told it's disconnected, the wallets work offline, and the bridge
+   can connect again.
+   */
+   loadWallets({walletId_BCDE_});
+   TestUtils::setBlocks({ "0", "1", "2", "3", "4" }, blk0dat_);
+   WebSocketServer::initPeerStore({
+      homedir_ / SERVER_AUTH_PEER_FILENAME, authPeersPassLbd_});
+   auto clients = std::make_shared<Clients>(theBDMt_->bdm());
+   startWSServer(clients);
+
+   ASSERT_TRUE(connectToIp(bridge_, "127.0.0.1", 9001, serverPubkey_));
+   ASSERT_TRUE(registerWallets(bridge_));
+   theBDMt_->start(Config::DBSettings::initMode());
+   ASSERT_EQ(theBDMt_->bdm()->waitUntilReady(5s), BDMState::Ready);
+   ASSERT_EQ(goOnline(bridge_), 4);
+
+   //hold the bridge's requests, so that it's waiting when the db goes
+   {
+      auto bdvMap = clients->getBdvIds();
+      ASSERT_EQ(bdvMap.size(), 1);
+      DBTestUtils::BdvPayloadNinja ninja{clients, *bdvMap.begin()};
+      ninja.beginPayloadCapture();
+
+      TestUtils::setBlocks({ "0", "1", "2", "3", "4", "5" }, blk0dat_);
+      nodePtr_->notifyNewBlock();
+      auto reader = ninja.getRequestReader();
+      ASSERT_NE(reader.second, nullptr);
+      auto request = reader.second->getRoot<Codec::BDV::Request>();
+      ASSERT_EQ(request.which(), Codec::BDV::Request::Which::BDV);
+      ASSERT_EQ(request.getBdv().which(),
+         Codec::BDV::BdvRequest::Which::GET_TXIOS);
+
+      ASSERT_NO_FATAL_FAILURE(dropDb());
+      ninja.stopPayloadCapture();
+   }
+
+   //offline
+   EXPECT_EQ(bridge_->bdvPtr(), nullptr);
+   EXPECT_THROW(bridge_->registerWallets(), std::runtime_error);
+   EXPECT_TRUE(
+      getWalletBalance(bridge_, walletId_BCDE_, accountId_BCDE_).empty());
+   EXPECT_TRUE(checkHasImports(bridge_, walletId_BCDE_));
+
+   //and back
+   ASSERT_NO_FATAL_FAILURE(bringDbBack(false));
+   auto wltBal = getWalletBalance(bridge_, walletId_BCDE_, accountId_BCDE_);
+   ASSERT_EQ(wltBal.size(), 4);
+   EXPECT_EQ(wltBal[0], TestChain::wltBal_BCDE[5][0]);
 }
 
 TEST_F(BridgeChainDataTests, TxIOCachePurge_SelectionBeforeDrop)

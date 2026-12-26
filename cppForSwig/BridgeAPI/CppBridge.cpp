@@ -36,6 +36,7 @@
 #include <Wallets/Accounts/AddressAccounts.h>
 
 #include <AsyncClient.h>
+#include <Network/WebSocketMessage.h>
 #include <TxClasses.h>
 #include <BDV_Notification.h>
 
@@ -722,7 +723,12 @@ void CppBridge::runNotificationProcessingThread()
                   //if we automate the db, we have to tell it to
                   //start parsing the chain
                   if (payload->socketName == bdvPtr_->getSocketName()) {
-                     bdvPtr_->start();
+                     try {
+                        bdvPtr_->start();
+                     } catch (const LWS_Error& e) {
+                        LOGWARN << "failed to start the db: " << e.what();
+                        cleanup();
+                     }
                   }
                }
                break;
@@ -804,8 +810,9 @@ void CppBridge::runNotificationProcessingThread()
                   }
                }
                if (!wltManager_->updateStateFromDB(std::move(payload))) {
-                  //wallet manager update failed, drop the bdv connection
-                  cleanup(true);
+                  //wallet manager update failed, drop the bdv connection. If
+                  //it went down by itself this is a regular disconnection
+                  cleanup(bdvPtr_->isValid());
                }
          }
       }

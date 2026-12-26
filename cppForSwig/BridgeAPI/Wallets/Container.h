@@ -9,6 +9,7 @@
 #pragma once
 
 #include <map>
+#include <stdexcept>
 #include <Wallets/WalletIdTypes.h>
 #include <Wallets/GetPassphrase.h>
 #include <Utils/Types.h>
@@ -57,8 +58,12 @@ namespace Armory
       };
 
       ////////
-      struct OfflineException
-      {};
+      struct OfflineException : public std::runtime_error
+      {
+         OfflineException() :
+            std::runtime_error("not connected to the db")
+         {}
+      };
 
       class WalletContainer
       {

@@ -460,6 +460,12 @@ void WebSocketClient::readService()
       }
 
       if (bip151Connection_->connectionComplete()) {
+         if (payload.getSize() < POLY1305MACLEN + AUTHASSOCDATAFIELDLEN) {
+            //too short to have the packet's size and MAC, wait for the rest
+            leftOverData_ = std::move(payload);
+            continue;
+         }
+
          //decrypt packet
          auto result = bip151Connection_->decryptPacket(
             payload.getRef(), payload);

@@ -809,6 +809,8 @@ Types::BdvId BdvClient::getID() const
 ////////
 void BdvClient::startThreads()
 {
+   //haltThreads joins initT_ once it got this lock
+   std::unique_lock<std::mutex> lock(cvMutex_);
    if (running_.fetch_or(1, std::memory_order_relaxed) != 0) {
       return;
    }
@@ -817,12 +819,15 @@ void BdvClient::startThreads()
 
 void BdvClient::haltThreads()
 {
-   running_.store(-1, std::memory_order_relaxed);
-   bdmReadyCV_.notify_all();
-   if (registrationBatch_ != nullptr) {
-      //this object is instantiated only while the registration mutex is held
-      registrationBatch_->halt();
+   {
+      //init holds the registration mutex while it waits on the batch
+      std::unique_lock<std::mutex> lock(cvMutex_);
+      running_.store(-1, std::memory_order_relaxed);
+      if (registrationBatch_ != nullptr) {
+         registrationBatch_->halt();
+      }
    }
+   bdmReadyCV_.notify_all();
    if (pushToClient != nullptr) {
       pushToClient->shutdown();
    }
@@ -936,8 +941,15 @@ void BdvClient::init()
          isReadyPromise_.set_value();
          return;
       }
-      registrationBatch_ = std::make_shared<RegistrationBatch>(
-         walletIds, std::move(addresses), isNew, callback);
+      {
+         std::unique_lock<std::mutex> lock(cvMutex_);
+         registrationBatch_ = std::make_shared<RegistrationBatch>(
+            walletIds, std::move(addresses), isNew, callback);
+         if (running_.load(std::memory_order_relaxed) != 1) {
+            //haltThreads ran before there was a batch to halt
+            registrationBatch_->halt();
+         }
+      }
       saf_->pushAddressBatch(registrationBatch_);
 
       //wait on registration callback
@@ -958,7 +970,10 @@ void BdvClient::init()
          registrationSuccess = futRegister.get();
          notifyBdv(false);
       }
-      registrationBatch_.reset();
+      {
+         std::unique_lock<std::mutex> lock(cvMutex_);
+         registrationBatch_.reset();
+      }
 
       if (!registrationSuccess) {
          //TODO: should notify client and disconnect it
@@ -970,21 +985,26 @@ void BdvClient::init()
       //addresses are now registered, populate the wallet maps
       auto promMerge = std::make_shared<std::promise<bool>>();
       auto futMerge = promMerge->get_future();
-      size_t count = 0; bool success = true;
-      auto regCallback = [promMerge, &count, &success, total=regQueue.size()](bool s)
+      auto count = std::make_shared<std::atomic<size_t>>(0);
+      auto regCallback = [promMerge, count, total=regQueue.size()](bool)
       {
-         success |= s;
-         if (++count == total) {
-            promMerge->set_value(success);
+         if (++*count == total) {
+            promMerge->set_value(true);
          }
       };
       for (const auto& regRequest : regQueue) {
          registerAWallet(regRequest, regCallback);
       }
 
-      //wait on address population process
+      //wait on address population process, it can't complete until the BDM is
+      //ready. The callbacks may run after this thread is gone if it's halted
       //TODO: notify on failure
-      futMerge.get();
+      while (futMerge.wait_for(100ms) != std::future_status::ready) {
+         if (running_.load(std::memory_order_relaxed) != 1) {
+            isReadyPromise_.set_value();
+            return;
+         }
+      }
    } else {
       //nothing to register, signal registration to progress the flow
       notifyBdv(false);

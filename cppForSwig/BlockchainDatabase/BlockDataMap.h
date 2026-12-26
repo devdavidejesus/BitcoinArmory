@@ -9,6 +9,7 @@
 #pragma once
 
 #include <memory>
+#include <mutex>
 #include <vector>
 #include <set>
 #include <map>
@@ -89,6 +90,8 @@ public:
    };
 
 private:
+   //new blocks update the paths while a side scan reads them
+   mutable std::mutex mu_;
    std::map<uint16_t, FileStat> paths_;
    const std::filesystem::path folderPath_;
    size_t totalBlockchainBytes_ = 0;
@@ -102,7 +105,7 @@ public:
    const std::filesystem::path& folderPath(void) const;
    unsigned fileCount(void) const;
    const std::filesystem::path& getLastFilePath(void) const;
-   const FileStat& getFileStatForID(uint16_t) const;
+   FileStat getFileStatForID(uint16_t) const;
 };
 
 /////////////////////////////////////////////////////////////////////////////

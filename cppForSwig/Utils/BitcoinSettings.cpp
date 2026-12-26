@@ -74,7 +74,7 @@ void BitcoinSettings::selectNetwork(NETWORK_MODE mode)
          pubkeyHashPrefix_ = (uint8_t)ScriptPrefix::HASH160_TESTNET;
          scriptHashPrefix_ = (uint8_t)ScriptPrefix::P2SH_TESTNET;
          privKeyPrefix_ = (uint8_t)ScriptPrefix::PRIVKEY_TESTNET;
-         bech32Prefix_ = "tb";
+         bech32Prefix_ = "bcrt";
          networkFlag_ = "regtest";
          networkSubdir_ = "regtest";
 
@@ -167,6 +167,15 @@ uint8_t BitcoinSettings::getPrivKeyPrefix()
       throw std::runtime_error("BitcoinSettings is uninitialized!");
    }
    return privKeyPrefix_;
+}
+
+const std::string& BitcoinSettings::getBech32Prefix()
+{
+   if (!isInitialized()) {
+      LOGERR << "BitcoinSettings is uninitialized!";
+      throw std::runtime_error("BitcoinSettings is uninitialized!");
+   }
+   return bech32Prefix_;
 }
 
 ////////////////////////////////////////////////////////////////////////////////

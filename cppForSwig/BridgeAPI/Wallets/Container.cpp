@@ -18,6 +18,7 @@
 #include <Wallets/Seeds/Backups.h>
 #include <BlockchainDatabase/txio.h>
 #include <AsyncClient.h>
+#include <Network/WebSocketMessage.h>
 #include "TxIOCache.h"
 
 using namespace Armory;
@@ -122,7 +123,9 @@ void WalletContainer::resetCache()
 ////////////////////////////////////////////////////////////////////////////////
 void WalletContainer::registerWithBDV(bool isNew)
 {
-   if (bdvPtr_ == nullptr) {
+   //the notification thread can reset bdvPtr_ and asyncWlt_ at any time
+   auto bdvPtr = bdvPtr_;
+   if (bdvPtr == nullptr) {
       throw OfflineException();
    }
    resetCache();
@@ -139,21 +142,30 @@ void WalletContainer::registerWithBDV(bool isNew)
    std::vector<BinaryData> addrVec;
    addrVec.insert(addrVec.end(), addrSet.begin(), addrSet.end());
 
-   asyncWlt_ = std::make_shared<AsyncClient::BtcWallet>(
-      bdvPtr_->getWalletObj(dbId_));
-   asyncWlt_->registerAddresses(addrVec, isNew);
+   auto asyncWlt = std::make_shared<AsyncClient::BtcWallet>(
+      bdvPtr->getWalletObj(dbId_));
+   asyncWlt_ = asyncWlt;
+   try {
+      asyncWlt->registerAddresses(addrVec, isNew);
+   } catch (const LWS_Error& e) {
+      LOGWARN << "lost the db while registering addresses: " << e.what();
+      throw OfflineException();
+   }
 }
 
 ////////////////////////////////////////////////////////////////////////////////
 void WalletContainer::unregisterFromBDV()
 {
-   if (bdvPtr_ == nullptr) {
+   auto asyncWlt = asyncWlt_;
+   if (bdvPtr_ == nullptr || asyncWlt == nullptr) {
       throw OfflineException();
    }
-   if (asyncWlt_ == nullptr) {
+   try {
+      asyncWlt->unregister();
+   } catch (const LWS_Error& e) {
+      LOGWARN << "lost the db while unregistering a wallet: " << e.what();
       throw OfflineException();
    }
-   asyncWlt_->unregister();
 }
 
 Types::Amount WalletContainer::getFullBalance() const

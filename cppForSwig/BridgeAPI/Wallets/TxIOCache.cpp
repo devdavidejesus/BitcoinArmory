@@ -237,6 +237,22 @@ const Tx& TxIOCache::getTxByHash(const Types::TxHash& txHash) const
 }
 
 ////////
+namespace
+{
+   //waits on a db reply, gives up if the db connection goes away
+   template<typename T>
+   bool waitOnDb(std::future<T>& fut,
+      const std::shared_ptr<AsyncClient::BlockDataViewer>& bdvPtr)
+   {
+      while (fut.wait_for(250ms) != std::future_status::ready) {
+         if (!bdvPtr->isValid()) {
+            return false;
+         }
+      }
+      return true;
+   }
+}
+
 std::pair<TxIOCache::PurgeStatus, uint32_t> TxIOCache::update(
    std::shared_ptr<AsyncClient::BlockDataViewer> bdvPtr,
    std::shared_ptr<Notifications::Push::Payload> payload)
@@ -268,18 +284,27 @@ std::pair<TxIOCache::PurgeStatus, uint32_t> TxIOCache::update(
    auto promTxios = std::make_shared<std::promise<std::vector<TxIOPair>>>();
    auto futTxios = promTxios->get_future();
 
-   bdvPtr->getTxios(fromHeight, [prom = promTxios]
-      (ReturnMessage<std::vector<TxIOPair>> result) {
-         try {
-            prom->set_value(result.get());
-         } catch (const ClientMessageError&) {
-            prom->set_exception(std::current_exception());
-         }
-   });
+   //the requests throw if the connection to the db is down already
    std::vector<TxIOPair> txios;
    try {
+      bdvPtr->getTxios(fromHeight, [prom = promTxios]
+         (ReturnMessage<std::vector<TxIOPair>> result) {
+            try {
+               prom->set_value(result.get());
+            } catch (const ClientMessageError&) {
+               prom->set_exception(std::current_exception());
+            }
+      });
+      if (!waitOnDb(futTxios, bdvPtr)) {
+         LOGWARN << "lost the db while fetching txios";
+         return { PurgeStatus::PurgeAll, UINT32_MAX };
+      }
       txios = futTxios.get();
-   } catch (const ClientMessageError&) {
+   } catch (const ClientMessageError& e) {
+      LOGWARN << "failed to fetch txios from the db: " << e.what();
+      return { PurgeStatus::PurgeAll, UINT32_MAX };
+   } catch (const LWS_Error& e) {
+      LOGWARN << "failed to fetch txios from the db: " << e.what();
       return { PurgeStatus::PurgeAll, UINT32_MAX };
    }
 
@@ -292,37 +317,47 @@ std::pair<TxIOCache::PurgeStatus, uint32_t> TxIOCache::update(
    //2. missing txs
    auto promTxs = std::make_shared<std::promise<std::vector<Tx>>>();
    auto futTxs = promTxs->get_future();
-   bdvPtr->getTxsByKey(missingTxKeys, [prom = promTxs]
-      (ReturnMessage<std::vector<Tx>> result) {
-         try {
-            prom->set_value(result.get());
-         } catch (const ClientMessageError&) {
-            prom->set_exception(std::current_exception());
-         }
-   });
 
    //3. missing headers
    auto promHeader = std::make_shared<
       std::promise<std::vector<std::shared_ptr<DBClientClasses::BlockHeader>>>>();
    auto futHeaders = promHeader->get_future();
-   AsyncClient::Blockchain bc{*bdvPtr};
-   bc.getHeadersById(missingBlockIds, [prom = promHeader]
-      (ReturnMessage<std::vector<std::shared_ptr<DBClientClasses::BlockHeader>>> result) {
-         try {
-            prom->set_value(result.get());
-         } catch (const ClientMessageError&) {
-            prom->set_exception(std::current_exception());
-         }
-      }
-   );
 
    //4. commit it all to the cache
    std::vector<Tx> txs;
    std::vector<std::shared_ptr<DBClientClasses::BlockHeader>> headers;
    try {
+      bdvPtr->getTxsByKey(missingTxKeys, [prom = promTxs]
+         (ReturnMessage<std::vector<Tx>> result) {
+            try {
+               prom->set_value(result.get());
+            } catch (const ClientMessageError&) {
+               prom->set_exception(std::current_exception());
+            }
+      });
+
+      AsyncClient::Blockchain bc{*bdvPtr};
+      bc.getHeadersById(missingBlockIds, [prom = promHeader]
+         (ReturnMessage<std::vector<std::shared_ptr<DBClientClasses::BlockHeader>>> result) {
+            try {
+               prom->set_value(result.get());
+            } catch (const ClientMessageError&) {
+               prom->set_exception(std::current_exception());
+            }
+         }
+      );
+
+      if (!waitOnDb(futTxs, bdvPtr) || !waitOnDb(futHeaders, bdvPtr)) {
+         LOGWARN << "lost the db while fetching txs and headers";
+         return { PurgeStatus::PurgeAll, UINT32_MAX };
+      }
       txs = futTxs.get();
       headers = futHeaders.get();
-   } catch (const ClientMessageError&) {
+   } catch (const ClientMessageError& e) {
+      LOGWARN << "failed to fetch txs or headers from the db: " << e.what();
+      return { PurgeStatus::PurgeAll, UINT32_MAX };
+   } catch (const LWS_Error& e) {
+      LOGWARN << "failed to fetch txs or headers from the db: " << e.what();
       return { PurgeStatus::PurgeAll, UINT32_MAX };
    }
    ReentrantLock lock(this);
@@ -418,16 +453,21 @@ TxIOCache::UpdateZCResult TxIOCache::updateZC(
    if (append) {
       auto promTxs = std::make_shared<std::promise<std::vector<Tx>>>();
       auto futTxs = promTxs->get_future();
-      bdvPtr->getTxsByKey(missingTxKeys, [prom = promTxs]
-         (ReturnMessage<std::vector<Tx>> result) {
-            try {
-               prom->set_value(result.get());
-            } catch (const ClientMessageError&) {
-               prom->set_exception(std::current_exception());
-            }
-      });
 
       try {
+         bdvPtr->getTxsByKey(missingTxKeys, [prom = promTxs]
+            (ReturnMessage<std::vector<Tx>> result) {
+               try {
+                  prom->set_value(result.get());
+               } catch (const ClientMessageError&) {
+                  prom->set_exception(std::current_exception());
+               }
+         });
+         if (!waitOnDb(futTxs, bdvPtr)) {
+            LOGWARN << "lost the db while fetching zc txs";
+            return { PurgeStatus::PurgeZC, {} };
+         }
+
          auto txs = futTxs.get();
          for (auto& tx : txs) {
             dbCache_->addTx(tx);
@@ -438,7 +478,11 @@ TxIOCache::UpdateZCResult TxIOCache::updateZC(
          //notifies us of that next
          removeZcTxs(missingTxKeys);
          return { PurgeStatus::NoPurge, {} };
-      } catch (const ClientMessageError&) {
+      } catch (const ClientMessageError& e) {
+         LOGWARN << "failed to fetch zc txs from the db: " << e.what();
+         return { PurgeStatus::PurgeZC, {} };
+      } catch (const LWS_Error& e) {
+         LOGWARN << "failed to fetch zc txs from the db: " << e.what();
          return { PurgeStatus::PurgeZC, {} };
       }
    } else {
@@ -786,23 +830,6 @@ void TxIOCache::addUnpooledTxs(const std::vector<BinaryData>& rawTxs)
       } catch (const std::exception& e) {
          LOGWARN << "not caching a tx that doesn't deserialize: " << e.what();
       }
-   }
-}
-
-////////
-namespace
-{
-   //waits on a db reply, gives up if the db connection goes away
-   template<typename T>
-   bool waitOnDb(std::future<T>& fut,
-      const std::shared_ptr<AsyncClient::BlockDataViewer>& bdvPtr)
-   {
-      while (fut.wait_for(250ms) != std::future_status::ready) {
-         if (!bdvPtr->isValid()) {
-            return false;
-         }
-      }
-      return true;
    }
 }
 

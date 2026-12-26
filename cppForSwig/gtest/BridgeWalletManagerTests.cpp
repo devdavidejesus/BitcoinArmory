@@ -303,7 +303,10 @@ TEST_F(WalletManagerTests, ShortButComplete)
          isShort = std::filesystem::file_size(path) < (last + 1) * pageSize;
       }
    }
+#ifndef _WIN32
+   //on Windows, LMDB grows the file before it writes the pages
    ASSERT_TRUE(isShort);
+#endif
 
    Bridge::WalletManager mgr{homedir_, nullptr};
    EXPECT_EQ(mgr.listWallets().size(), 1);

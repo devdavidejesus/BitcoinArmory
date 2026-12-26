@@ -442,6 +442,22 @@ TEST_F(AddressTests, getScrAddrForAddrStr_Network)
       "3J98t1WpEZ73CNmQviecrnyiWrnqRhWNLy"), std::runtime_error);
    EXPECT_THROW(BtcUtils::getScrAddrForAddrStr(
       "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4"), std::runtime_error);
+
+   //regtest has testnet's base58 prefixes, not its segwit one
+   Config::reset();
+   Config::parseArgs({
+      "--offline",
+      "--regtest",
+      "--datadir=./fakehomedir" },
+      Config::ProcessType::DB);
+
+   const auto scrAddr = READHEX("90751e76e8199196d454941c45d1b3a323f1433bd6");
+   EXPECT_EQ(BtcUtils::getScrAddrForAddrStr(
+      "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080"), scrAddr);
+   EXPECT_EQ(BtcUtils::getAddressStrFromScrAddr(scrAddr),
+      "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080");
+   EXPECT_THROW(BtcUtils::getScrAddrForAddrStr(
+      "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx"), std::runtime_error);
 }
 
 ////////////////////////////////////////////////////////////////////////////////

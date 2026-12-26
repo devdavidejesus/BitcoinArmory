@@ -1691,21 +1691,13 @@ SecureBinaryData BtcUtils::decodePrivKeyBase58(const std::string& strPrivKey)
 std::string BtcUtils::scrAddrToSegWitAddress(const BinaryData& scrAddr)
 {
    //hardcoded for version 0 witness programs for now
-   const char* headerPtr;
-   if (Armory::Config::BitcoinSettings::getPubkeyHashPrefix() ==
-      (uint8_t)ScriptPrefix::HASH160) {
-      headerPtr = SEGWIT_ADDRESS_MAINNET_HEADER;
-   } else if (Armory::Config::BitcoinSettings::getPubkeyHashPrefix() ==
-      (uint8_t)ScriptPrefix::HASH160_TESTNET) {
-      headerPtr = SEGWIT_ADDRESS_TESTNET_HEADER;
-   } else {
-      throw std::runtime_error("invalid network for segwit address");
-   }
+   const auto& prefix =
+      Armory::Config::BitcoinSettings::getBech32Prefix();
 
    //73 + header size
    std::string result; result.resize(75);
    if (segwit_addr_encode(
-      (char*)result.c_str(), headerPtr, 0,
+      (char*)result.c_str(), prefix.c_str(), 0,
       scrAddr.getPtr(), scrAddr.getSize()) == 0) {
       throw std::runtime_error("failed to encode to sw address!");
    }
@@ -1723,23 +1715,15 @@ std::pair<BinaryData, int> BtcUtils::segWitAddressToScrAddr(
    const std::string& swAddr)
 {
    //hardcoded for version 0 witness programs for now
-   const char* headerPtr;
-   if (Armory::Config::BitcoinSettings::getPubkeyHashPrefix() ==
-      (uint8_t)ScriptPrefix::HASH160) {
-      headerPtr = SEGWIT_ADDRESS_MAINNET_HEADER;
-   } else if (Armory::Config::BitcoinSettings::getPubkeyHashPrefix() ==
-      (uint8_t)ScriptPrefix::HASH160_TESTNET) {
-      headerPtr = SEGWIT_ADDRESS_TESTNET_HEADER;
-   } else {
-      throw std::runtime_error("invalid network for segwit address");
-   }
+   const auto& prefix =
+      Armory::Config::BitcoinSettings::getBech32Prefix();
 
    int ver;
    size_t len;
    BinaryData result;
    result.resize(40);
    if (segwit_addr_decode(&ver, result.getPtr(), &len,
-      headerPtr, swAddr.c_str()) == 0) {
+      prefix.c_str(), swAddr.c_str()) == 0) {
       throw std::runtime_error("failed to decode sw address!");
    }
 

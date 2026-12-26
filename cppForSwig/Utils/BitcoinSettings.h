@@ -36,9 +36,6 @@
 #define MAINNET_GENESIS_HASH_HEX    "6fe28c0ab6f1b372c1a6a246ae63f74f931e8365e15a089c68d6190000000000"
 #define MAINNET_GENESIS_TX_HASH_HEX "3ba3edfd7a7b12b27ac72c3e67768f617fc81bc3888a51323a9fb8aa4b1e5e4a"
 
-#define SEGWIT_ADDRESS_MAINNET_HEADER "bc"
-#define SEGWIT_ADDRESS_TESTNET_HEADER "tb"
-
 struct btc_chainparams_;
 
 namespace Armory
@@ -98,6 +95,7 @@ namespace Armory
          static uint8_t getPubkeyHashPrefix(void);
          static uint8_t getScriptHashPrefix(void);
          static uint8_t getPrivKeyPrefix(void);
+         static const std::string& getBech32Prefix(void);
 
          static const BinaryData& getGenesisBlockHash(void);
          static const BinaryData& getGenesisTxHash(void);

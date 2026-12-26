@@ -170,6 +170,7 @@ const std::filesystem::path& BlockFiles::folderPath() const
 
 unsigned BlockFiles::fileCount() const
 {
+   std::unique_lock<std::mutex> lock(mu_);
    return paths_.size();
 }
 
@@ -218,6 +219,8 @@ void BlockFiles::detectAllBlockFiles()
 
 void BlockFiles::detectNewBlockFiles()
 {
+   std::unique_lock<std::mutex> lock(mu_);
+
    //we expect consecutive new block files
    auto lastFilePath = getLastFilePath();
    auto fileID = FileUtils::blkPathToIntID(lastFilePath);
@@ -254,9 +257,9 @@ const std::filesystem::path& BlockFiles::getLastFilePath() const
    return paths_.rbegin()->second.path;
 }
 
-const BlockFiles::FileStat& BlockFiles::getFileStatForID(
-   uint16_t fileID) const
+BlockFiles::FileStat BlockFiles::getFileStatForID(uint16_t fileID) const
 {
+   std::unique_lock<std::mutex> lock(mu_);
    auto iter = paths_.find(fileID);
    if (iter == paths_.end()) {
       LOGERR << "no file path for id " << fileID;
