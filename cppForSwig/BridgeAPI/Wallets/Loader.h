@@ -185,6 +185,14 @@ namespace Armory
          std::shared_ptr<Armory::Wallets::AssetWallet_Single> migrate(
             const Passphrase::UnlockFunc&,
             const Wallets::IO::CreateWalletParams&) const;
+         void fillWallet(
+            std::shared_ptr<Armory::Wallets::AssetWallet_Single>) const;
+
+         std::vector<SecureBinaryData> getImports(
+            const SecureBinaryData&, bool) const;
+         void addImports(
+            std::shared_ptr<Armory::Wallets::AssetWallet_Single>,
+            std::vector<SecureBinaryData>&, const Passphrase::SetNew&) const;
 
       public:
          Armory135Header(const std::filesystem::path&);

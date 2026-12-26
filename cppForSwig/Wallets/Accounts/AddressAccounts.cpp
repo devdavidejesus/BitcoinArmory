@@ -1296,6 +1296,10 @@ std::string AddressAccount::getDisplayName() const
    if (isLegacy()) {
       return "Armory Legacy";
    }
+   if (ID_ == AddressAccountId{IMPORTS_ACCOUNT_PRIV} ||
+       ID_ == AddressAccountId{IMPORTS_ACCOUNT_PUB}) {
+      return "Imports";
+   }
    try {
       auto outerAcc = getOuterAccount();
       auto root = outerAcc->getRoot();

@@ -24,7 +24,7 @@ from ui.QtExecuteSignal import TheSignalExecution
 from ui.CoinControlUI import CoinControlDlg, RBFDlg
 
 from qtdialogs.DlgShowKeyList import DlgShowKeyList
-from qtdialogs.qtdefines import AdvancedOptionsFrame, ArmoryFrame, \
+from qtdialogs.qtdefines import USERMODE, AdvancedOptionsFrame, ArmoryFrame, \
    VERTICAL, HORIZONTAL, STRETCH, MIN_PASSWD_WIDTH, \
    tightSizeNChar, makeHorizFrame, makeVertFrame, \
    QRichLabel, QPixMapButton, GETFONT, STYLE_SUNKEN, HLINE, \
@@ -213,7 +213,11 @@ class SelectWalletFrame(ArmoryFrame):
       frmLayout.addWidget(self.dispDescr,  2, 2, 1, 1)
       frmLayout.addWidget(self.dispBal,    3, 2, 1, 1)
 
-      if coinControlCallback:
+      #the frame can be given a set of coins in all user modes, picking them by
+      #hand is for experts
+      self.showCoinCtrl = coinControlCallback is not None and \
+         self.main.usermode == USERMODE.Expert
+      if self.showCoinCtrl:
          self.lblCoinCtrl = QRichLabel(self.tr('Source: All addresses'), doWrap=False)
          frmLayout.addWidget(self.lblCoinCtrl, 4, 2, 1, 1)
 
@@ -303,6 +307,9 @@ class SelectWalletFrame(ArmoryFrame):
       self.updateOnRBF()
 
    def updateRBFLabel(self):
+      if not self.showCoinCtrl:
+         return
+
       #reset coin control label to signify RBF and coin control are mutually exclusive
       self.lblCoinCtrl.setText(self.tr('Source: N/A'))
 
@@ -350,9 +357,10 @@ class SelectWalletFrame(ArmoryFrame):
             self.altBalance = None
             self.customUtxoList = None
             self.useAllCCList = False
-            self.btnCoinCtrl.setEnabled(wlt.getBalance('Spendable')>0)
-            self.lblCoinCtrl.setText(self.tr('Source: All addresses') if wlt.getBalance('Spendable')>0 else\
-                                     self.tr('Source: 0 addresses' ))
+            if self.showCoinCtrl:
+               self.btnCoinCtrl.setEnabled(wlt.getBalance('Spendable')>0)
+               self.lblCoinCtrl.setText(self.tr('Source: All addresses') if wlt.getBalance('Spendable')>0 else\
+                                        self.tr('Source: 0 addresses' ))
             self.dlgcc = None
             self.dlgrbf = None
             self.updateOnCoinControl()
@@ -770,6 +778,14 @@ class WalletBackupFrame(ArmoryFrame):
       self.optDigitalBackupTop.setFont(GETFONT('Var', bold=True))
       self.optIndivKeyListTop.setFont(GETFONT('Var', bold=True))
 
+      # Fragmented backups don't work in 0.97 yet, so they stay visible but
+      # disabled.
+      self.optPaperBackupFrag.setEnabled(False)
+      self.optPaperBackupFrag.setToolTip(self.tr('Not available yet in 0.97'))
+      for opt in [self.optDigitalBackupPlain, self.optDigitalBackupCrypt]:
+         opt.setToolTip(self.tr('The backup is a copy of the wallet file: '
+            'it is encrypted if your wallet is'))
+
       # I need to be able to unset the sub-options when they become disabled
       self.optPaperBackupNONE = QtWidgets.QRadioButton('')
       self.optDigitalBackupNONE = QtWidgets.QRadioButton('')
@@ -837,8 +853,8 @@ class WalletBackupFrame(ArmoryFrame):
       self.featuresTips[F.ProtImport] = createToolTipWidget(self.tr(
          '<i>This wallet <u>does not</u> currently have any imported '
          'addresses, so you can safely ignore this feature!</i> '
-         'When imported addresses are present, backups only protects those '
-         'imported before the backup was made.  You must replace that '
+         'When imported addresses are present, only digital backups protect '
+         'those imported before the backup was made.  You must replace that '
          'backup if you import more addresses! '))
 
       self.featuresTips[F.LostPass] = createToolTipWidget(self.tr(
@@ -934,8 +950,8 @@ class WalletBackupFrame(ArmoryFrame):
 
       if self.hasImportedAddr:
          self.featuresTips[self.FEATURES.ProtImport].setText(self.tr(
-            'When imported addresses are present, backups only protects those '
-            'imported before the backup was made!  You must replace that '
+            'When imported addresses are present, only digital backups protect '
+            'those imported before the backup was made!  You must replace that '
             'backup if you import more addresses! '
             '<i>Your wallet <u>does</u> contain imported addresses</i>.'))
 
@@ -963,6 +979,10 @@ class WalletBackupFrame(ArmoryFrame):
             'Paper backups are preferred to digital backups, because you '
             'know the paper backup will work no matter how many years (or '
             'decades) it sits in storage.')
+         if self.hasImportedAddr:
+            txtPaper += self.tr(
+               '<br><br><b>Paper backups do not have the imported keys of '
+               'this wallet!</b> Use "Export Key Lists" to save them.')
          txtDigital = self.tr(
             'Digital backups can be saved to an external hard-drive or '
             'USB removable media.  It is recommended you make a few '
@@ -994,7 +1014,7 @@ class WalletBackupFrame(ArmoryFrame):
          if index == self.OPTIONS.Paper1:
             self.lblSelFeat.setText(self.tr('Single-Sheet Paper Backup'), bold=True)
             self.featuresImgs[self.FEATURES.ProtGen   ].setPixmap(chk())
-            self.featuresImgs[self.FEATURES.ProtImport].setPixmap(chk())
+            self.featuresImgs[self.FEATURES.ProtImport].setPixmap(_X_())
             self.featuresImgs[self.FEATURES.LostPass  ].setPixmap(chk())
             self.featuresImgs[self.FEATURES.Durable   ].setPixmap(chk())
             self.featuresImgs[self.FEATURES.Visual    ].setPixmap(chk())
@@ -1062,7 +1082,7 @@ class WalletBackupFrame(ArmoryFrame):
    def optionClicked(self):
       if self.optPaperBackupTop.isChecked():
          self.optPaperBackupOne.setEnabled(True)
-         self.optPaperBackupFrag.setEnabled(True)
+         self.optPaperBackupOne.setChecked(True)
          self.optDigitalBackupPlain.setEnabled(False)
          self.optDigitalBackupCrypt.setEnabled(False)
          self.optDigitalBackupPlain.setChecked(False)
@@ -1070,8 +1090,15 @@ class WalletBackupFrame(ArmoryFrame):
          self.optDigitalBackupNONE.setChecked(True)
          self.btnDoIt.setText(self.tr('Create Paper Backup'))
       elif self.optDigitalBackupTop.isChecked():
-         self.optDigitalBackupPlain.setEnabled(True)
-         self.optDigitalBackupCrypt.setEnabled(True)
+         try:
+            isCrypt = self.wlt.bridgeWalletObj.getData().usesEncryption
+         except Exception:
+            #makeWalletCopy runs into it too, and says so
+            isCrypt = self.wlt.useEncryption
+         self.optDigitalBackupPlain.setEnabled(not isCrypt)
+         self.optDigitalBackupCrypt.setEnabled(isCrypt)
+         self.optDigitalBackupPlain.setChecked(not isCrypt)
+         self.optDigitalBackupCrypt.setChecked(isCrypt)
          self.optPaperBackupOne.setEnabled(False)
          self.optPaperBackupFrag.setEnabled(False)
          self.optPaperBackupOne.setChecked(False)
@@ -1111,13 +1138,8 @@ class WalletBackupFrame(ArmoryFrame):
       elif self.optPaperBackupFrag.isChecked():
          isBackupCreated = OpenPaperBackupDialog('Frag',
             self.parent(), self.main, self.wlt, passphrase=passphrase)
-      elif self.optDigitalBackupPlain.isChecked():
-         if self.main.digitalBackupWarning():
-            isBackupCreated = self.main.makeWalletCopy(
-               self, self.wlt, 'Decrypt', 'decrypt')
-      elif self.optDigitalBackupCrypt.isChecked():
-         isBackupCreated = self.main.makeWalletCopy(
-            self, self.wlt, 'Encrypt', 'encrypt')
+      elif self.optDigitalBackupTop.isChecked():
+         isBackupCreated = self.main.makeWalletCopy(self, self.wlt)
       elif self.optIndivKeyListTop.isChecked():
          # DlgShowKeyList drives the unlock itself through the CppBridge
          # callback flow, so there is no need to unlock the wallet here.
@@ -1147,11 +1169,12 @@ class WizardCreateWatchingOnlyWalletFrame(ArmoryFrame):
          'watching-only wallet to someone who needs to monitor the wallet '
          'but should not be able to move the money. '
          '<br><br>'
-         'Click the button to save a watching-only copy of this wallet. '
-         'Use the "<i>Import or Restore Wallet</i>" button in the '
-         'upper-right corner'))
+         'Saving a watching-only copy of this wallet is not available '
+         'yet in 0.97.'))
       lbtnForkWlt = QtWidgets.QPushButton('Create Watching-Only Copy')
       lbtnForkWlt.clicked.connect(self.forkOnlineWallet)
+      lbtnForkWlt.setEnabled(False)
+      lbtnForkWlt.setToolTip(self.tr('Not available yet in 0.97'))
       layout = QtWidgets.QVBoxLayout()
       layout.addWidget(summaryText)
       layout.addWidget(lbtnForkWlt)

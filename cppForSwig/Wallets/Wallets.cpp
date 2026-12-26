@@ -1725,21 +1725,16 @@ const AssetId& AssetWallet_Single::derivePrivKeyFromPath(
    auto chaincode = rootBip32->getChaincode();
 
    //derive
-   auto hdNode = BIP32_Node::getHDNodeFromPrivateKey(
-      0, 0, 0, privKey, chaincode);
-
+   BIP32_Node hdNode;
+   hdNode.initFromPrivateKey(0, 0, 0, privKey, chaincode);
    for (unsigned i=0; i<derPath.size(); i++) {
-      if (!btc_hdnode_private_ckd(&hdNode, derPath[i])) {
-         BIP32_Node::wipeNode(hdNode);
-         throw std::runtime_error("failed to derive bip32 private key");
-      }
+      hdNode.derivePrivate(derPath[i]);
    }
 
-   //add to decrypted data container, wipe the node and return id
-   const auto& id = decryptedData_->insertClearTextAssetData(
-      hdNode.private_key, BTC_ECKEY_PKEY_LENGTH);
-   BIP32_Node::wipeNode(hdNode);
-   return id;
+   //add to decrypted data container and return id
+   const auto& derivedKey = hdNode.getPrivateKey();
+   return decryptedData_->insertClearTextAssetData(
+      derivedKey.getPtr(), derivedKey.getSize());
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -1880,6 +1875,13 @@ void AssetWallet_Single::importPublicData(const WalletPublicData& wpd,
          if (outerAccIter == accData.accountDataMap_.end()) {
             throw WalletException("[importPublicData] "
                "Address account data missing outer account");
+         }
+
+         //accounts for imported keys have no derivation scheme, and the public
+         //data doesn't carry their keys
+         if (outerAccIter->second.derivationData_.empty()) {
+            throw WalletException("[importPublicData] "
+               "imported keys can't be copied");
          }
 
          //reconstruct derivation scheme object
@@ -2380,8 +2382,32 @@ std::filesystem::path AssetWallet_Single::forkWatchingOnly(
 
    //check file does not exist
    if (FileUtils::pathExists(newPath, 0)) {
-      throw WalletException("WO wallet filename already exists");
+      throw WalletException(
+         "WO wallet file already exists: " + newPath.string());
    }
+
+   //a commit that fails on a full disk is fatal for the process. The copy is
+   //smaller than the wallet, leave some room for what else is written.
+   std::error_code ec;
+   auto space = std::filesystem::space(newPath.parent_path(), ec);
+   if (!ec && space.available <
+      FileUtils::getFileSize(wpd.path) + 1024 * 1024) {
+      throw WalletException("not enough disk space for the WO wallet");
+   }
+
+   //drop the partial file if any of this throws. This has to be set before the
+   //iface, so that the file is closed by then.
+   struct PartialFile
+   {
+      std::filesystem::path path;
+      ~PartialFile()
+      {
+         std::error_code ec;
+         if (!path.empty()) {
+            std::filesystem::remove(path, ec);
+         }
+      }
+   } partialFile{newPath};
 
    //init wallet db interface
    auto woIface = createIface(IO::CreateFileParams{newPath, woCtrlPassObj});
@@ -2403,6 +2429,7 @@ std::filesystem::path AssetWallet_Single::forkWatchingOnly(
 
    //close dbs
    woIface.reset();
+   partialFile.path.clear();
 
    //return the file name of the wo wallet
    return newPath;

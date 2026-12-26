@@ -1084,6 +1084,55 @@ TEST_F(DerivationTests, BIP32_Tests)
 }
 
 ////////////////////////////////////////////////////////////////////////////////
+TEST_F(DerivationTests, BIP32_SeveralThreads)
+{
+   //derive from the seed, hardened and soft, private and public
+   auto derive = [this](unsigned id)->SecureBinaryData
+   {
+      BIP32_Node node;
+      node.initFromSeed(seed_);
+      node.derivePrivate(0x80000000 + id);
+      auto pubNode = node.getPublicCopy();
+      node.derivePrivate(id);
+      pubNode.derivePublic(id);
+      if (pubNode.getPublicKey() != node.getPublicKey()) {
+         return {};
+      }
+      return node.getBase58();
+   };
+
+   const unsigned count = 200;
+   std::vector<SecureBinaryData> expected;
+   for (unsigned i=0; i<count; i++) {
+      expected.emplace_back(derive(i));
+      ASSERT_FALSE(expected.back().empty());
+   }
+
+   std::atomic<unsigned> bad{0};
+   auto run = [&]()
+   {
+      for (unsigned i=0; i<count * 10; i++) {
+         try {
+            if (derive(i % count) != expected[i % count]) {
+               ++bad;
+            }
+         } catch (const std::exception&) {
+            ++bad;
+         }
+      }
+   };
+
+   std::vector<std::thread> threads;
+   for (unsigned i=0; i<4; i++) {
+      threads.emplace_back(run);
+   }
+   for (auto& thr : threads) {
+      thr.join();
+   }
+   EXPECT_EQ(bad, 0U);
+}
+
+////////////////////////////////////////////////////////////////////////////////
 TEST_F(DerivationTests, ArmoryChain_Tests)
 {
    SecureBinaryData chaincode = READHEX(
@@ -2657,6 +2706,73 @@ TEST_F(WalletInterfaceTest, WalletIfaceTransaction_Concurrency_Test)
    //final check
    IO::WalletIfaceTransaction tx{nullptr, dbIface.get(), false};
    EXPECT_EQ(checkDbValues(&tx, finalMap2), 0U);
+}
+
+////////////////////////////////////////////////////////////////////////////////
+TEST_F(WalletInterfaceTest, WriteWhileAnotherLoads)
+{
+   //2 wallet files, one is written to while the other is loaded
+   auto rawRoot = Cryptography::PRNG::generateRandomStrong(32);
+   auto controlSalt = Cryptography::PRNG::generateRandomStrong(32);
+   std::string dbName{"test"};
+
+   auto open = [&](LMDB::Env& dbEnv)->std::unique_ptr<IO::DBInterface>
+   {
+      auto dbIface = std::make_unique<IO::DBInterface>(
+         &dbEnv, dbName, controlSalt, ENCRYPTION_TOPLAYER_VERSION);
+      dbIface->loadAllEntries(rawRoot);
+      return dbIface;
+   };
+   auto write = [](IO::DBInterface* dbIface, unsigned count)
+   {
+      auto val = Cryptography::PRNG::generateRandomStrong(2000);
+      for (unsigned i=0; i<count; i++) {
+         IO::WalletIfaceTransaction tx{nullptr, dbIface, true};
+         for (unsigned y=0; y<20; y++) {
+            tx.insert(WRITE_UINT32_BE(i * 20 + y), val.getRef().copy());
+         }
+      }
+   };
+
+   LMDB::Env written{3}, loaded{3};
+   written.open(dbPath_, MDB_NOSYNC);
+   written.setMapSize(100*1024*1024ULL);
+   loaded.open(homedir_ / "other.wallet", MDB_NOSYNC);
+   loaded.setMapSize(100*1024*1024ULL);
+   {
+      auto dbIface = open(loaded);
+      write(dbIface.get(), 10);
+   }
+
+   std::atomic<bool> done{false};
+   unsigned failedLoads = 0;
+   std::thread loadThr([&]()
+   {
+      while (!done) {
+         try {
+            auto dbIface = open(loaded);
+            if (dbIface->getEntryCount() != 200) {
+               ++failedLoads;
+            }
+         } catch (const std::exception&) {
+            ++failedLoads;
+         }
+      }
+   });
+   {
+      auto dbIface = open(written);
+      write(dbIface.get(), 200);
+   }
+   done = true;
+   loadThr.join();
+   EXPECT_EQ(failedLoads, 0U);
+
+   //what was written has to be readable
+   try {
+      EXPECT_EQ(open(written)->getEntryCount(), 4000U);
+   } catch (const std::exception& e) {
+      ADD_FAILURE() << "can't load the written file: " << e.what();
+   }
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -7342,6 +7458,12 @@ TEST_F(WalletsTest, CompactFile_SwapFolder)
    ASSERT_TRUE(std::filesystem::is_directory(swapFolder));
    EXPECT_TRUE(std::filesystem::is_empty(swapFolder));
 
+#ifndef _WIN32
+   //only its owner can read the file
+   EXPECT_EQ(std::filesystem::status(filename).permissions(),
+      std::filesystem::perms::owner_read | std::filesystem::perms::owner_write);
+#endif
+
    //reload with the new control passphrase
    auto newPassLbd = [&newPass](const std::set<EncryptionKeyId>&)
    ->Passphrase::Result
@@ -7626,6 +7748,7 @@ TEST_F(WalletsTest, WalletDisplayNames)
    auto importAccId = legacyWlt->setupImportAccount();
    auto importAcc = legacyWlt->getAccountForID(importAccId);
    ASSERT_NE(importAcc, nullptr);
+   EXPECT_EQ(importAcc->getDisplayName(), "Imports");
    EXPECT_EQ(importAcc->getDerivationSchemeDisplay(), "N/A");
    //the imports account sets no default address type
    EXPECT_EQ(importAcc->getDefaultAddressType(), AddressEntryType::Default);
@@ -7824,6 +7947,110 @@ TEST_F(WalletsTest, BIP32_ArmoryDefault)
          EXPECT_EQ(assetID.first, accID);
       }
    }
+}
+
+////////////////////////////////////////////////////////////////////////////////
+TEST_F(WalletsTest, NewAddress_WhileUseCountMoves)
+{
+   /*
+   The use count is moved up to what's on chain while 2 threads wait on the db
+   for a new address: they get one each past the one that's used, and the count
+   is still right once the wallet is loaded again.
+   */
+   IO::CreateWalletParams params{
+      homedir_,
+      Passphrase::SetNew{1ms, 0, SecureBinaryData::fromString("password")},
+      Passphrase::SetNew{1ms, 0, controlPass_},
+      nullptr, 20
+   };
+   std::unique_ptr<Seeds::ClearTextSeed> seed(
+      new Seeds::ClearTextSeed_Armory());
+   auto assetWlt = AssetWallet_Single::createFromSeed(
+      std::move(seed), params);
+   auto accPtr = assetWlt->getAccountForID(assetWlt->getMainAccountID());
+
+   int indexes[2] = {-1, -1};
+   std::vector<std::thread> threads;
+   {
+      auto tx = assetWlt->beginSubDBTransaction(assetWlt->getDbName(), true);
+      for (auto& index : indexes) {
+         threads.emplace_back([&index, &accPtr, &assetWlt]()
+         {
+            index = accPtr->getNewAddress(
+               assetWlt->getIface())->getID().getAssetKey();
+         });
+      }
+
+      //let them get to the db
+      std::this_thread::sleep_for(200ms);
+      accPtr->markAssetAsHighestUsed(assetWlt->getIface(),
+         AssetId{accPtr->getOuterAccountID(), 10});
+   }
+   for (auto& thr : threads) {
+      thr.join();
+   }
+
+   EXPECT_NE(indexes[0], indexes[1]);
+   for (auto index : indexes) {
+      EXPECT_GT(index, 10);
+   }
+
+   auto path = assetWlt->getDbFilename();
+   auto accId = assetWlt->getMainAccountID();
+   accPtr.reset();
+   assetWlt.reset();
+   auto loadedWlt = AssetWallet::loadMainWalletFromFile(
+      IO::ReadOnlyFileParams{path, controlLbd_});
+   auto loadedAcc = loadedWlt->getAccountForID(accId);
+   auto nextAddr = loadedAcc->getNewAddress(loadedWlt->getIface());
+   EXPECT_EQ(nextAddr->getID().getAssetKey(), 13);
+}
+
+////////////////////////////////////////////////////////////////////////////////
+TEST_F(WalletsTest, NewAddress_WhileSyncWaits)
+{
+   /*
+   The other way around: a new address is given out while the use count waits on
+   the db to be moved up. It isn't given out again once the wallet is loaded.
+   */
+   IO::CreateWalletParams params{
+      homedir_,
+      Passphrase::SetNew{1ms, 0, SecureBinaryData::fromString("password")},
+      Passphrase::SetNew{1ms, 0, controlPass_},
+      nullptr, 20
+   };
+   std::unique_ptr<Seeds::ClearTextSeed> seed(
+      new Seeds::ClearTextSeed_Armory());
+   auto assetWlt = AssetWallet_Single::createFromSeed(
+      std::move(seed), params);
+   auto accPtr = assetWlt->getAccountForID(assetWlt->getMainAccountID());
+
+   int index = -1;
+   std::thread thr;
+   {
+      auto tx = assetWlt->beginSubDBTransaction(assetWlt->getDbName(), true);
+      thr = std::thread([&accPtr, &assetWlt]()
+      {
+         accPtr->markAssetAsHighestUsed(assetWlt->getIface(),
+            AssetId{accPtr->getOuterAccountID(), 10});
+      });
+
+      //let it get to the db
+      std::this_thread::sleep_for(200ms);
+      index = accPtr->getNewAddress(
+         assetWlt->getIface())->getID().getAssetKey();
+   }
+   thr.join();
+
+   auto path = assetWlt->getDbFilename();
+   auto accId = assetWlt->getMainAccountID();
+   accPtr.reset();
+   assetWlt.reset();
+   auto loadedWlt = AssetWallet::loadMainWalletFromFile(
+      IO::ReadOnlyFileParams{path, controlLbd_});
+   auto loadedAcc = loadedWlt->getAccountForID(accId);
+   auto nextAddr = loadedAcc->getNewAddress(loadedWlt->getIface());
+   EXPECT_GT(nextAddr->getID().getAssetKey(), std::max(index, 10));
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -9345,6 +9572,13 @@ TEST_F(WalletsTest, ImportScrAddr)
       //LB1 PS2H
       auto keyLB1_P2SH = wltWO->importScrAddr(TestChain::lb1ScrAddrP2SH);
       keyToAddrMap.emplace(TestChain::lb1ScrAddrP2SH, keyLB1_P2SH);
+
+      //P2WSH
+      auto p2wshScrAddr = BtcUtils::getTxOutScrAddr(
+         BtcUtils::getP2WSHOutputScript(READHEX(
+         "1863143c14c5166804bd19203356da136c985678cd4d27a1b8c6329604903262")));
+      auto keyP2WSH = wltWO->importScrAddr(p2wshScrAddr);
+      keyToAddrMap.emplace(p2wshScrAddr, keyP2WSH);
 
       //LB1
       auto keyLB1 = wltWO->importRawScript(TestChain::lb1ScrAddr);
@@ -12377,6 +12611,51 @@ TEST_F(BackupTests, BIP39_EntropyLength)
             std::move(seedPtr)), std::runtime_error) << len;
       }
    }
+}
+
+////////////////////////////////////////////////////////////////////////////////
+TEST_F(BackupTests, BIP39_SeveralThreads)
+{
+   using namespace Seeds;
+   auto run = [](const SecureBinaryData& entropy)->std::string
+   {
+      auto dict = ClearTextSeed_BIP39::Dictionnary::English_Trezor;
+      auto seed = std::make_unique<ClearTextSeed_BIP39>(entropy, dict);
+      std::string result{seed->getRootNode()->getBase58().toHexStr()};
+
+      auto backup = Helpers::getBIP39BackupString(std::move(seed));
+      auto bip39 = dynamic_cast<Backup_BIP39*>(backup.get());
+      result += bip39->getMnemonicString();
+      return result;
+   };
+
+   std::vector<SecureBinaryData> entropies;
+   std::vector<std::string> expected;
+   for (unsigned i=0; i<4; i++) {
+      entropies.emplace_back(Cryptography::PRNG::generateRandomStrong(32));
+      expected.emplace_back(run(entropies.back()));
+   }
+
+   std::atomic<unsigned> bad{0};
+   std::vector<std::thread> threads;
+   for (unsigned i=0; i<4; i++) {
+      threads.emplace_back([&, i]()
+      {
+         for (unsigned y=0; y<50; y++) {
+            try {
+               if (run(entropies[i]) != expected[i]) {
+                  ++bad;
+               }
+            } catch (const std::exception&) {
+               ++bad;
+            }
+         }
+      });
+   }
+   for (auto& thr : threads) {
+      thr.join();
+   }
+   EXPECT_EQ(bad, 0U);
 }
 
 ////////////////////////////////////////////////////////////////////////////////

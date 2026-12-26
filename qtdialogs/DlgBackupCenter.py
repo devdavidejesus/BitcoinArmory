@@ -12,10 +12,11 @@
 
 from qtpy import QtCore, QtGui, QtWidgets
 
-from armoryengine.ArmoryUtils import toUnicode, USE_TESTNET, \
-   USE_REGTEST, LOGEXCEPT, LOGINFO, LOGERROR, LOGWARN
+from armoryengine.ArmoryUtils import toUnicode, IS_TEST_NETWORK, \
+   LOGEXCEPT, LOGINFO, LOGERROR, LOGWARN
 from armoryengine.AddressUtils import binary_to_base58, \
    encodePrivKeyBase58, hash160_to_addrStr
+from armoryengine.ArmoryUtils import makePrivateFile
 from armorycolors import htmlColor, Colors
 
 from ui.WalletFrames import WalletBackupFrame
@@ -79,16 +80,15 @@ class DlgSimpleBackup(ArmoryDialog):
 
       # ## Digital
       lblDigital = QRichLabel(self.tr(
-         'Create an unencrypted copy of your wallet file, including imported '
-         'addresses.'))
+         'Create a copy of your wallet file, including imported addresses. '
+         'If your wallet has a passphrase, so does the copy.'))
       btnDigital = QtWidgets.QPushButton(self.tr('Make Digital Backup'))
 
       # ## Other
       btnOther = QtWidgets.QPushButton(self.tr('See Other Backup Options'))
 
       def backupDigital():
-         if self.main.digitalBackupWarning():
-            self.main.makeWalletCopy(self, self.wlt, 'Decrypt', 'decrypt')
+         if self.main.makeWalletCopy(self, self.wlt):
             self.accept()
 
       def backupPaper():
@@ -624,6 +624,9 @@ class DlgPrintBackup(ArmoryDialog):
       self.printer.setPageSize(QtGui.QPageSize.PageSizeId.Letter)
 
       if QtPrintSupport.QPrintDialog(self.printer).exec_():
+         # "Print to file": Qt keeps the mode of a file that exists
+         if self.printer.outputFileName():
+            makePrivateFile(self.printer.outputFileName())
          painter = QtGui.QPainter(self.printer)
          painter.setRenderHint(QtGui.QPainter.TextAntialiasing)
 
@@ -655,7 +658,7 @@ class DlgPrintBackup(ArmoryDialog):
                'Write it in the red box in upper-right corner '
                u'of each printed page. <br><br>SecurePrint\u200b\u2122 code: '
                f'<font color="{textBlue}" '
-               f'size=5><b>{self.randpass.toBinStr()}</b></font> <br><br> '
+               f'size=5><b>{self.backupData.spPass}</b></font> <br><br> '
                '<b>NOTE: the above code <u>is</u> case-sensitive!</b>'),
                QtWidgets.QMessageBox.Ok)
          if self.chkSecurePrint.isChecked():
@@ -690,7 +693,7 @@ class DlgPrintBackup(ArmoryDialog):
       MARGIN = self.scene.MARGIN_PIXELS
       doMask = self.chkSecurePrint.isChecked()
 
-      if USE_TESTNET or USE_REGTEST:
+      if IS_TEST_NETWORK:
          self.scene.drawPixmapFile('./img/armory_logo_green_h56.png')
       else:
          self.scene.drawPixmapFile('./img/armory_logo_h36.png')
@@ -1253,6 +1256,7 @@ class DlgFragBackup(ArmoryDialog):
       if len(toUnicode(savepath)) == 0:
          return
 
+      makePrivateFile(savepath)
       fout = open(savepath, 'w')
       fout.write('Wallet ID:     %s\n' % wid)
       fout.write('Create Date:   %s\n' % unixTimeToFormatStr(RightNow()))

@@ -6,7 +6,10 @@
 //                                                                            //
 ////////////////////////////////////////////////////////////////////////////////
 
+#include <fstream>
+
 #include "BridgeTestUtils.h"
+#include "Wallets/Seeds/Backups.h"
 
 ////////////////////////////////////////////////////////////////////////////////
 // BridgeWalletTests
@@ -273,6 +276,48 @@ protected:
       return std::chrono::milliseconds(reply.getWallet().getGetUnlockTime());
    }
 
+   std::tuple<std::string, std::vector<std::string>, std::filesystem::path>
+   createWalletWithBackup(const std::string& ctrlPass)
+   {
+      //a wallet on a new root, not loaded in the bridge: its id, the lines of
+      //its paper backup and its file
+      auto wltPtr = Wallets::AssetWallet_Single::createFromSeed(
+         std::make_unique<Seeds::ClearTextSeed_Armory>(),
+         Wallets::IO::CreateWalletParams{
+            homedir,
+            {1ms, 0, SecureBinaryData::fromString("privpass")},
+            {1ms, 0, SecureBinaryData::fromString(ctrlPass)},
+            nullptr, 4});
+      auto lock = wltPtr->lockDecryptedContainer(
+         [](const std::set<Wallets::EncryptionKeyId>&)->Passphrase::Result
+         {
+            return { SecureBinaryData::fromString("privpass"), true };
+         });
+      auto backup = Seeds::Helpers::getWalletBackup(wltPtr, true);
+      auto backupE16 = dynamic_cast<Seeds::Backup_Easy16*>(backup.get());
+      if (backupE16 == nullptr) {
+         return {};
+      }
+      return {
+         wltPtr->getID(),
+         {
+            std::string{backupE16->getRoot(Seeds::LineIndex::One, false)},
+            std::string{backupE16->getRoot(Seeds::LineIndex::Two, false)}
+         },
+         wltPtr->getDbFilename() };
+   }
+
+   std::set<std::string> getWalletFiles() const
+   {
+      std::set<std::string> result;
+      for (const auto& entry : std::filesystem::directory_iterator{homedir}) {
+         if (entry.path().extension() == ".lmdb") {
+            result.emplace(entry.path().filename().string());
+         }
+      }
+      return result;
+   }
+
    std::pair<std::string, std::string> loadWOWallet()
    {
       //a watching only wallet on a new key, loaded into the bridge: its
@@ -286,6 +331,154 @@ protected:
          }
       }
       return {};
+   }
+
+   std::pair<bool, std::string> forkWatchingOnly(
+      const std::string& walletId, const std::string& controlPass)
+   {
+      //success, with the path of the copy or the error
+      uint64_t refId = rand();
+      {
+         capnp::MallocMessageBuilder message;
+         auto toBridge = message.initRoot<Codec::Bridge::ToBridge>();
+         toBridge.setReferenceId(refId);
+         auto request = toBridge.initWallet();
+         request.setWalletId(walletId);
+         request.setForkWatchingOnly("forkPrompt");
+         pushRequest(bridge_, serializeCapnp(message));
+      }
+
+      std::pair<bool, std::string> result;
+      bool run = true;
+      while (run) {
+         auto msg = waitOnReplyFor(30s);
+         if (msg == nullptr) {
+            return { false, "no reply" };
+         }
+         readFromBridge(msg,
+            [&](const Codec::Bridge::FromBridge::Reader& fromBridge)
+         {
+            if (fromBridge.which() == Codec::Bridge::FromBridge::REPLY) {
+               auto reply = fromBridge.getReply();
+               EXPECT_EQ(reply.getReferenceId(), refId);
+               result.first = reply.getSuccess();
+               result.second = result.first ?
+                  reply.getWallet().getForkWatchingOnly() : reply.getError();
+               run = false;
+               return;
+            }
+
+            auto prompt = fromBridge.getPrompt();
+            if (prompt.which() != Codec::Bridge::Prompt::SET_PASSPHRASE) {
+               return;
+            }
+            capnp::MallocMessageBuilder message;
+            auto toBridge = message.initRoot<Codec::Bridge::ToBridge>();
+            auto promptReply = toBridge.initPrompt();
+            promptReply.setSuccess(true);
+            promptReply.setReplyId(prompt.getReplyId());
+            auto setPass = promptReply.initSetPassphrase();
+            setPass.setPassphrase(controlPass);
+            setPass.setKdfTargetMs(1);
+            pushRequest(bridge_, serializeCapnp(message));
+         });
+      }
+      return result;
+   }
+
+   std::map<std::string, std::pair<int64_t, int64_t>> getAccounts(
+      const std::string& walletId)
+   {
+      //lookup and use count by account id
+      std::map<std::string, std::pair<int64_t, int64_t>> result;
+      for (const auto& accId : getWalletAccountIds(bridge_, walletId)) {
+         auto data = getWalletData(bridge_, walletId, accId);
+         result.emplace(accId, std::make_pair(data.lookup, data.useCount));
+      }
+      return result;
+   }
+
+   bool deleteWallet(const std::string& walletId)
+   {
+      capnp::MallocMessageBuilder message;
+      auto toBridge = message.initRoot<Codec::Bridge::ToBridge>();
+      toBridge.setReferenceId(rand());
+      toBridge.initWalletManager().setDeleteWallet(walletId);
+      pushRequest(bridge_, serializeCapnp(message));
+
+      bool success = false;
+      readFromBridge(waitOnReply(),
+         [&success](const Codec::Bridge::FromBridge::Reader& fromBridge)
+         { success = fromBridge.getReply().getSuccess(); });
+      return success;
+   }
+
+   void restartBridge()
+   {
+      bridge_.reset();
+      replyQueue.clear();
+      bridge_ = std::make_shared<Bridge::CppBridge>(
+         std::make_shared<TestBridgeSocket>());
+   }
+
+   std::set<std::string> getWalletFileNames() const
+   {
+      std::set<std::string> result;
+      for (const auto& entry : std::filesystem::directory_iterator(homedir)) {
+         auto name = entry.path().filename().string();
+         if (name.ends_with(".lmdb")) {
+            result.emplace(name);
+         }
+      }
+      return result;
+   }
+
+   //the public side of a wallet, a watching only copy has to match it
+   struct PublicContent
+   {
+      std::string label;
+      std::string description;
+      std::map<BinaryData, std::string> comments;
+      std::map<Wallets::AssetId, std::string> usedAddresses;
+      std::set<BinaryData> addrHashes;
+
+      PublicContent(const Wallets::AssetWallet& wlt) :
+         label(wlt.getLabel()), description(wlt.getDescription()),
+         comments(wlt.getCommentMap()), addrHashes(wlt.getAddrHashSet())
+      {
+         for (const auto& addr : wlt.getUsedAddressMap()) {
+            usedAddresses.emplace(addr.first, addr.second->getAddress());
+         }
+      }
+      bool operator==(const PublicContent&) const = default;
+   };
+
+   std::shared_ptr<Wallets::AssetWallet_Single> createUsedWallet(
+      std::unique_ptr<Seeds::ClearTextSeed> seed,
+      const std::string& privPass, const std::string& controlPass={})
+   {
+      //addresses of each type, a change address, comments and labels
+      auto wlt = Wallets::AssetWallet_Single::createFromSeed(
+         std::move(seed), Wallets::IO::CreateWalletParams{
+            homedir,
+            {1ms, 0, SecureBinaryData::fromString(privPass)},
+            {1ms, 0, SecureBinaryData::fromString(controlPass)},
+            nullptr, 10
+         });
+      wlt->setLabel("a label");
+      wlt->setDescription("a description");
+      for (const auto& accId : wlt->getAccountIDs()) {
+         auto accPtr = wlt->getAccountForID(accId);
+         for (auto addrType : accPtr->getAddressTypeSet()) {
+            accPtr->getNewAddress(wlt->getIface(), addrType);
+         }
+         accPtr->getNewChangeAddress(wlt->getIface());
+      }
+      for (const auto& addr : wlt->getUsedAddressMap()) {
+         wlt->setComment(addr.second->getPrefixedHash(),
+            "comment for " + addr.second->getAddress());
+      }
+      return wlt;
    }
 
    std::pair<bool, std::string> getFeeForMaxValStatus(
@@ -634,6 +827,63 @@ TEST_F(BridgeWalletTests, ListWO)
 }
 
 ////////////////////////////////////////////////////////////////////////////////
+TEST_F(BridgeWalletTests, LoadFullWalletAndWO)
+{
+   //a full wallet and its WO copy, both in the datadir
+   std::string walletId;
+   {
+      auto wlt = Wallets::AssetWallet_Single::createFromSeed(
+         std::make_unique<Seeds::ClearTextSeed_Armory>(),
+         Wallets::IO::CreateWalletParams{
+            homedir,
+            {1ms, 0, SecureBinaryData::fromString("privPass")},
+            {1ms, 0, {}},
+            nullptr, 10
+         });
+      walletId = wlt->getID();
+      wlt->setLabel("a label");
+      std::filesystem::path fullPath = wlt->getDbFilename();
+      wlt.reset();
+      Wallets::AssetWallet::forkWatchingOnly({fullPath, {}}, {1ms, 0, {}});
+   }
+
+   //the full wallet gets loaded
+   auto wallets = loadWallets(bridge_);
+   ASSERT_EQ(wallets.size(), 1U);
+   ASSERT_FALSE(wallets.at(walletId).watchingOnly);
+   auto lines = getWalletBackup(bridge_, walletId, "privPass",
+      Codec::Bridge::WalletBackup::Type::ARMORY200_A);
+
+   //the copy does once the full wallet is gone
+   {
+      capnp::MallocMessageBuilder message;
+      auto toBridge = message.initRoot<Codec::Bridge::ToBridge>();
+      toBridge.setReferenceId(rand());
+      toBridge.initWalletManager().setDeleteWallet(walletId);
+      pushRequest(bridge_, serializeCapnp(message));
+      waitOnReply();
+   }
+   wallets = loadWallets(bridge_);
+   ASSERT_EQ(wallets.size(), 1U);
+   ASSERT_TRUE(wallets.at(walletId).watchingOnly);
+
+   //restore the full wallet over the copy, it's still a full one on next start
+   restoreWallet(bridge_, lines, walletId,
+      Codec::Bridge::WalletBackup::Type::ARMORY200_A,
+      "newPass", 1ms, 0, true, 9);
+   bridge_.reset();
+   replyQueue.clear();
+   bridge_ = std::make_shared<Bridge::CppBridge>(
+      std::make_shared<TestBridgeSocket>());
+   wallets = loadWallets(bridge_);
+   ASSERT_EQ(wallets.size(), 1U);
+   EXPECT_FALSE(wallets.at(walletId).watchingOnly);
+   EXPECT_EQ(wallets.at(walletId).label, "a label");
+   EXPECT_EQ(getWalletBackup(bridge_, walletId, "newPass",
+      Codec::Bridge::WalletBackup::Type::ARMORY200_A), lines);
+}
+
+////////////////////////////////////////////////////////////////////////////////
 TEST_F(BridgeWalletTests, CreateWallet)
 {
    //create the wallet
@@ -821,7 +1071,7 @@ TEST_F(BridgeWalletTests, DeleteWallet)
       try {
          auto walletData = progressWalletCreation(
             bridge_, promptId,
-            "pass1", 500ms, 0, 100);
+            "pass1", 500ms, 8, 100);
          masterId = walletData.masterId;
          path = walletData.path;
       } catch (const std::exception& e) {
@@ -1218,6 +1468,72 @@ TEST_F(BridgeWalletTests, RestoreWallet_LegacyWO)
    }
 }
 
+TEST_F(BridgeWalletTests, RestoreMerge_Imports)
+{
+   auto wltId = createImportWallet(homedir, {TestChain::privKeyAddrB});
+   listWallets(bridge_);
+   loadWallets(bridge_);
+   ASSERT_TRUE(checkHasImports(bridge_, wltId));
+   auto lines = getWalletBackup(bridge_, wltId, "privPass1",
+      Codec::Bridge::WalletBackup::Type::ARMORY200_A);
+   ASSERT_EQ(lines.size(), 2);
+
+   {
+      capnp::MallocMessageBuilder message;
+      auto toBridge = message.initRoot<Codec::Bridge::ToBridge>();
+      toBridge.setReferenceId(rand());
+      auto restoreReq = toBridge.initUtils().initRestoreWallet();
+      restoreReq.setPromptId("merge");
+      auto rootLines = restoreReq.initRoot(2);
+      rootLines.set(0, lines[0]);
+      rootLines.set(1, lines[1]);
+      pushRequest(bridge_, serializeCapnp(message));
+   }
+
+   //ask for a merge
+   uint32_t replyId = 0;
+   readFromBridge(waitOnReply(),
+      [&replyId](Codec::Bridge::FromBridge::Reader fromBridge)
+   {
+      ASSERT_EQ(fromBridge.which(), Codec::Bridge::FromBridge::PROMPT);
+      ASSERT_EQ(fromBridge.getPrompt().getRestore().which(),
+         Codec::Bridge::Prompt::RestorePrompt::CHECK_WALLET_ID);
+      replyId = fromBridge.getPrompt().getReplyId();
+   });
+   {
+      capnp::MallocMessageBuilder message;
+      auto toBridge = message.initRoot<Codec::Bridge::ToBridge>();
+      toBridge.setReferenceId(rand());
+      auto prompt = toBridge.initPrompt();
+      prompt.setSuccess(true);
+      prompt.setReplyId(replyId);
+      prompt.setRestore(Codec::Bridge::PromptReply::RestoreMode::MERGE);
+      pushRequest(bridge_, serializeCapnp(message));
+   }
+
+   //it fails right away, there is no passphrase prompt before that
+   readFromBridge(waitOnReply(),
+      [](Codec::Bridge::FromBridge::Reader fromBridge)
+   {
+      ASSERT_EQ(fromBridge.which(), Codec::Bridge::FromBridge::PROMPT);
+      ASSERT_EQ(fromBridge.getPrompt().which(),
+         Codec::Bridge::Prompt::RESTORE);
+      auto restore = fromBridge.getPrompt().getRestore();
+      ASSERT_EQ(restore.which(),
+         Codec::Bridge::Prompt::RestorePrompt::FAILURE);
+      EXPECT_EQ(std::string(restore.getFailure()),
+         "this wallet has imported keys, a merge can't carry them over. "
+         "Export its key lists first, then overwrite it");
+   });
+
+   //the wallet is still loaded, with its imported key
+   auto exported = exportPrivateKeys(bridge_, wltId, "privPass1", true,
+      "00001200");
+   ASSERT_TRUE(exported.success);
+   ASSERT_EQ(exported.keys.size(), 1);
+   EXPECT_EQ(exported.keys[0].privKey, TestChain::privKeyAddrB);
+}
+
 TEST_F(BridgeWalletTests, RestoreMerge)
 {
    //create the wallet
@@ -1480,6 +1796,79 @@ TEST_F(BridgeWalletTests, Migrate_Legacy)
    }
 }
 
+////////////////////////////////////////////////////////////////////////////////
+TEST_F(BridgeWalletTests, Migrate_Unencrypted)
+{
+   //legacy wallet without encryption
+   const std::string wltId{"28m472Xbm"sv};
+   const std::string fileName = std::string{"armory_"sv} +
+      std::string{wltId} +
+      std::string{"_.wallet"sv};
+   const std::filesystem::path wltPath{fileName};
+   writeUnencryptedLegacyWallet(homedir / wltPath);
+
+   //list the wallet
+   try {
+      auto wltList = listWallets(bridge_);
+      ASSERT_EQ(wltList.size(), 1);
+
+      auto wltInfoLegacy = wltList.at(fileName);
+      ASSERT_EQ(wltInfoLegacy.walletId, wltId);
+      ASSERT_FALSE(wltInfoLegacy.staged);
+      ASSERT_EQ(wltInfoLegacy.loadState, 1);
+      ASSERT_EQ(wltInfoLegacy.accountIds.size(), 0);
+   } catch (const std::exception& e) {
+      ASSERT_TRUE(false) << e.what();
+   }
+
+   //migrate it
+   auto promptId = Cryptography::PRNG::fortuna.generateRandom(10).toHexStr();
+   uint64_t refId = rand();
+   {
+      capnp::MallocMessageBuilder message;
+      auto toBridge = message.initRoot<Codec::Bridge::ToBridge>();
+      toBridge.setReferenceId(refId);
+      auto mgrRequest = toBridge.initWalletManager();
+      auto migrationRequest = mgrRequest.initMigrateWallet();
+      migrationRequest.setWalletPath(fileName);
+      migrationRequest.setPromptId(promptId);
+      auto rawReq = serializeCapnp(message);
+      pushRequest(bridge_, rawReq);
+   }
+
+   /*
+   There should be no unlock request, only the prompts of the new wallet.
+   progressWalletCreation throws on anything else.
+   */
+   auto wltData = progressWalletCreation(
+      bridge_, promptId, "newpass", 250ms, 32, 104);
+
+   //validate success
+   auto result = waitOnReply();
+   kj::ArrayPtr<const capnp::word> words(
+      reinterpret_cast<const capnp::word*>(result->data.getPtr()),
+      result->data.getSize() / sizeof(capnp::word));
+   capnp::FlatArrayMessageReader reader(words);
+   auto fromBridge = reader.getRoot<Codec::Bridge::FromBridge>();
+   ASSERT_EQ(fromBridge.which(), Codec::Bridge::FromBridge::REPLY);
+   auto reply = fromBridge.getReply();
+   ASSERT_EQ(reply.getReferenceId(), refId);
+   ASSERT_TRUE(reply.getSuccess());
+
+   {
+      auto wallets = loadWallets(bridge_);
+      ASSERT_EQ(wallets.size(), 1);
+      auto iter = wallets.find(wltId);
+      ASSERT_NE(iter, wallets.end());
+
+      ASSERT_TRUE(iter->second.encrypted);
+      ASSERT_FALSE(iter->second.watchingOnly);
+      EXPECT_EQ(iter->second.kdfMemReq, 32);
+      EXPECT_EQ(iter->second.lookup, 104);
+      EXPECT_EQ(iter->second.addresses.size(), 3);
+   }
+}
+
 TEST_F(BridgeWalletTests, ImportWallet_Legacy)
 {
    std::filesystem::path legacyWalletFile{"input_files/legacy.wallet"sv};
@@ -1662,7 +2051,7 @@ TEST_F(BridgeWalletTests, ChangeWalletPassphrase)
    {
       Wallets::IO::CreateWalletParams params{
          homedir,
-         {500ms, 0, SecureBinaryData::fromString(currentPass)},
+         {1ms, 8, SecureBinaryData::fromString(currentPass)},
          {1ms, 0, {}},
          nullptr, 4
       };
@@ -1691,14 +2080,11 @@ TEST_F(BridgeWalletTests, ChangeWalletPassphrase)
    auto wallets = loadWallets(bridge_);
    ASSERT_EQ(wallets.size(), 1);
    ASSERT_EQ(wallets.begin()->first, walletId);
+   EXPECT_GE(wallets.begin()->second.kdfMemReq, 8);
 
    /* 3. check current passphrase, grab backup */
-   auto now = std::chrono::system_clock::now();
    auto wltBackupLines = getWalletBackup(bridge_, walletId, currentPass,
       Codec::Bridge::WalletBackup::Type::ARMORY200_A);
-   auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
-      std::chrono::system_clock::now() - now);
-   EXPECT_GE(elapsed, 500ms);
    ASSERT_EQ(wltBackupLines.size(), 2);
    ASSERT_EQ(wltBackupLines[0].size(), 46);
    ASSERT_EQ(wltBackupLines[1].size(), 46);
@@ -1719,12 +2105,8 @@ TEST_F(BridgeWalletTests, ChangeWalletPassphrase)
 
    /* 6. check new passphrase unlocks wallet */
    try {
-      auto now = std::chrono::system_clock::now();
       auto newLines = getWalletBackup(bridge_, walletId, newPass,
          Codec::Bridge::WalletBackup::Type::ARMORY200_A);
-      auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
-         std::chrono::system_clock::now() - now);
-      EXPECT_GE(elapsed, 500ms);
       ASSERT_EQ(newLines.size(), 2);
       ASSERT_EQ(newLines[0], wltBackupLines[0]);
       ASSERT_EQ(newLines[1], wltBackupLines[1]);
@@ -1835,6 +2217,128 @@ TEST_F(BridgeWalletTests, ExportPrivateKeysEncrypted)
       EXPECT_EQ(restoredKeys.size(), originalKeys.size())
          << "restored " << restoredKeys.size() << " keys, expected "
          << originalKeys.size();
+   }
+}
+
+////////////////////////////////////////////////////////////////////////////////
+TEST_F(BridgeWalletTests, RestoreWallet_ReplaceWatchingOnly)
+{
+   //restore the full wallet over its watching-only copy: they have the same
+   //wallet id, but their files don't have the same name
+   auto [walletId, lines, fullPath] = createWalletWithBackup({});
+   ASSERT_FALSE(walletId.empty());
+   auto woPath = Wallets::AssetWallet::forkWatchingOnly(
+      {fullPath, {}}, {1ms, 0, {}});
+   std::filesystem::remove(fullPath);
+
+   auto wallets = loadWallets(bridge_);
+   ASSERT_EQ(wallets.size(), 1U);
+   ASSERT_TRUE(wallets.at(walletId).watchingOnly);
+
+   restoreWallet(bridge_, lines, walletId,
+      Codec::Bridge::WalletBackup::Type::ARMORY200_A,
+      "newpass", 1ms, 0, false, 500);
+
+   //the replaced file is gone, or it would be loaded on the next start
+   EXPECT_FALSE(std::filesystem::exists(woPath));
+   EXPECT_EQ(getWalletFiles(), std::set<std::string>{
+      fullPath.filename().string()});
+   EXPECT_FALSE(getWalletData(bridge_, walletId, {}).watchingOnly);
+}
+
+////////////////////////////////////////////////////////////////////////////////
+TEST_F(BridgeWalletTests, RestoreWallet_WatchingOnlyOverFull)
+{
+   //the watching-only backup of a loaded wallet can't replace it
+   auto [walletId, lines, path] = createWalletWithBackup({});
+   ASSERT_FALSE(walletId.empty());
+   std::vector<std::string> woLines;
+   {
+      auto wltPtr = std::dynamic_pointer_cast<Wallets::AssetWallet_Single>(
+         Wallets::AssetWallet::loadMainWalletFromFile({path, {}}));
+      auto backup = Seeds::Helpers::getWalletBackup(wltPtr, false);
+      auto backupWO = dynamic_cast<Seeds::Backup_Easy16Public*>(backup.get());
+      ASSERT_NE(backupWO, nullptr);
+      woLines = {
+         std::string{backupWO->getBackupId()},
+         std::string{backupWO->getPublicRoot(Seeds::LineIndex::One)},
+         std::string{backupWO->getPublicRoot(Seeds::LineIndex::Two)},
+         std::string{backupWO->getChaincode(Seeds::LineIndex::One)},
+         std::string{backupWO->getChaincode(Seeds::LineIndex::Two)}
+      };
+   }
+   ASSERT_FALSE(loadWallets(bridge_).at(walletId).watchingOnly);
+
+   //fails with a prompt instead of the reply
+   EXPECT_ANY_THROW(restoreWallet(bridge_, woLines, walletId,
+      Codec::Bridge::WalletBackup::Type::ARMORY200_A,
+      {}, 1ms, 0, false, 500));
+   EXPECT_EQ(getWalletFiles(), std::set<std::string>{
+      path.filename().string()});
+   EXPECT_FALSE(getWalletData(bridge_, walletId, {}).watchingOnly);
+}
+
+////////////////////////////////////////////////////////////////////////////////
+TEST_F(BridgeWalletTests, RestoreWallet_LoadedFromElsewhere)
+{
+   //the wallet was loaded from a file that isn't in the datadir (a backup on
+   //a USB key): the restore doesn't touch that file
+   auto [walletId, lines, path] = createWalletWithBackup({});
+   ASSERT_FALSE(walletId.empty());
+   std::filesystem::path otherDir{"./otherdir"};
+   FileUtils::removeDirectory(otherDir);
+   std::filesystem::create_directory(otherDir);
+   auto otherPath = otherDir / "backup.lmdb";
+   std::filesystem::rename(path, otherPath);
+
+   {
+      capnp::MallocMessageBuilder message;
+      auto toBridge = message.initRoot<Codec::Bridge::ToBridge>();
+      toBridge.setReferenceId(rand());
+      toBridge.initUtils().setImportWallet(otherPath.string());
+      auto rawReq = serializeCapnp(message);
+      pushRequest(bridge_, rawReq);
+      waitOnReply();
+   }
+   ASSERT_EQ(loadWallets(bridge_).size(), 1U);
+
+   restoreWallet(bridge_, lines, walletId,
+      Codec::Bridge::WalletBackup::Type::ARMORY200_A,
+      "newpass", 1ms, 0, false, 500);
+   EXPECT_TRUE(std::filesystem::exists(otherPath));
+   EXPECT_EQ(getWalletFiles(), std::set<std::string>{
+      path.filename().string()});
+
+   bridge_.reset();
+   FileUtils::removeDirectory(otherDir);
+}
+
+////////////////////////////////////////////////////////////////////////////////
+TEST_F(BridgeWalletTests, RestoreWallet_FileNotLoaded)
+{
+   //the wallet is in the datadir, but it isn't loaded: its control header is
+   //encrypted. A restore has to keep the file: labels, comments and imported
+   //keys aren't in the backup.
+   auto [walletId, lines, path] = createWalletWithBackup("ctrlPass");
+   ASSERT_FALSE(walletId.empty());
+   auto readFile = [](const std::filesystem::path& path)
+   {
+      std::ifstream file(path, std::ios::binary);
+      return std::string{std::istreambuf_iterator<char>(file), {}};
+   };
+   const auto original = readFile(path);
+   ASSERT_FALSE(original.empty());
+   ASSERT_TRUE(loadWallets(bridge_).empty());
+
+   auto oldPath = FileUtils::appendTagToPath(path, "_old");
+   for (unsigned i = 0; i < 2; i++) {
+      restoreWallet(bridge_, lines, walletId,
+         Codec::Bridge::WalletBackup::Type::ARMORY200_A,
+         "newpass", 1ms, 0, false, 500);
+      EXPECT_EQ(getWalletFiles(), (std::set<std::string>{
+         path.filename().string(), oldPath.filename().string()}));
+      EXPECT_TRUE(readFile(oldPath) == original);
+      EXPECT_FALSE(readFile(path) == original);
    }
 }
 
@@ -2314,6 +2818,227 @@ TEST_F(BridgeWalletTests, ForkWO)
 }
 
 ////////////////////////////////////////////////////////////////////////////////
+TEST_F(BridgeWalletTests, ForkWO_Content)
+{
+   //the copy has all the public data of the full wallet, and no private data
+   auto root = []()
+   { return Cryptography::PRNG::generateRandomStrong(32); };
+   auto makeSeeds = [&root]()
+   {
+      std::vector<std::unique_ptr<Seeds::ClearTextSeed>> seeds;
+      seeds.emplace_back(std::make_unique<Seeds::ClearTextSeed_Armory>());
+      //migrated from 1.35: the older ones have a random chaincode
+      seeds.emplace_back(std::make_unique<Seeds::ClearTextSeed_Armory>(
+         root(), root(), Seeds::LegacyType::Armory135));
+      seeds.emplace_back(std::make_unique<Seeds::ClearTextSeed_BIP32>(
+         Seeds::SeedType::BIP32_Structured));
+      return seeds;
+   };
+
+   for (const std::string privPass : { "privPass", "" }) {
+      for (auto& seed : makeSeeds()) {
+         auto wlt = createUsedWallet(std::move(seed), privPass);
+         const std::string walletId = wlt->getID();
+         const auto mainAccount = wlt->getMainAccountID();
+         const PublicContent content(*wlt);
+         ASSERT_GE(content.usedAddresses.size(), 3U);
+         ASSERT_EQ(content.comments.size(), content.usedAddresses.size());
+
+         //the private data of the full wallet, encrypted and not
+         std::vector<BinaryData> secrets;
+         {
+            auto lock = wlt->lockDecryptedContainer(
+               [&privPass](const std::set<Wallets::EncryptionKeyId>&)
+               ->Passphrase::Result
+               { return { SecureBinaryData::fromString(privPass), true }; });
+            auto addSecret = [&](
+               std::shared_ptr<Wallets::Encryption::EncryptedAssetData> data)
+            {
+               secrets.emplace_back(data->getCipherText());
+               secrets.emplace_back(wlt->getDecryptedValue(data));
+            };
+            addSecret(wlt->getEncryptedSeed());
+            addSecret(std::dynamic_pointer_cast<Assets::AssetEntry_Single>(
+               wlt->getRoot())->getPrivKey());
+            for (const auto& addr : content.usedAddresses) {
+               auto getAsset = [&wlt, &addr]()
+               {
+                  return std::dynamic_pointer_cast<Assets::AssetEntry_Single>(
+                     wlt->getAssetForID(addr.first));
+               };
+               //this creates the private keys that aren't there yet
+               wlt->getDecryptedPrivateKeyForAsset(getAsset());
+               addSecret(getAsset()->getPrivKey());
+            }
+         }
+
+         //how many of these are in the file, whatever the entry
+         auto countSecrets = [&secrets](const Wallets::AssetWallet& wlt)
+         {
+            std::set<BinaryData> found;
+            auto iface = wlt.getIface();
+            for (const auto& dbName : { std::string{WALLETHEADER_DBNAME},
+               wlt.getDbName() }) {
+               auto tx = iface->beginReadTransaction(dbName);
+               auto iter = tx->getIterator();
+               for (; iter->isValid(); iter->advance()) {
+                  BinaryData value(iter->value());
+                  for (const auto& secret : secrets) {
+                     if (value.contains(secret)) {
+                        found.emplace(secret);
+                     }
+                  }
+               }
+            }
+            return found.size();
+         };
+         //the seed, the root and the used addresses, all encrypted
+         ASSERT_EQ(countSecrets(*wlt), 2 + content.usedAddresses.size());
+         wlt.reset();
+
+         loadWallets(bridge_);
+         const auto accounts = getAccounts(walletId);
+         auto [success, woPath] = forkWatchingOnly(walletId, {});
+         ASSERT_TRUE(success) << woPath;
+
+         //the full wallet stays loaded until it's deleted
+         EXPECT_FALSE(getWalletData(bridge_, walletId, {}).watchingOnly);
+         ASSERT_TRUE(deleteWallet(walletId));
+         EXPECT_EQ(getWalletFileNames(), std::set<std::string>{
+            std::filesystem::path(woPath).filename().string()});
+
+         restartBridge();
+         EXPECT_TRUE(loadWallets(bridge_).at(walletId).watchingOnly);
+         EXPECT_EQ(getAccounts(walletId), accounts);
+
+         //check the file, the bridge has to let go of it first
+         restartBridge();
+         auto woWlt = std::dynamic_pointer_cast<Wallets::AssetWallet_Single>(
+            Wallets::AssetWallet::loadMainWalletFromFile({woPath, {}}));
+         ASSERT_NE(woWlt, nullptr);
+         EXPECT_TRUE(PublicContent(*woWlt) == content);
+         EXPECT_EQ(woWlt->getMainAccountID(), mainAccount);
+         EXPECT_EQ(woWlt->getEncryptedSeed(), nullptr);
+         for (const auto& addr : content.usedAddresses) {
+            EXPECT_FALSE(woWlt->getAssetForID(addr.first)->hasPrivateKey());
+         }
+
+         EXPECT_EQ(countSecrets(*woWlt), 0U);
+         woWlt.reset();
+         std::filesystem::remove(woPath);
+      }
+   }
+}
+
+////////////////////////////////////////////////////////////////////////////////
+TEST_F(BridgeWalletTests, ForkWO_UnknownWallet)
+{
+   auto [success, error] = forkWatchingOnly("notAWallet", {});
+   EXPECT_FALSE(success);
+   EXPECT_EQ(error, "no wallet for id notAWallet");
+}
+
+////////////////////////////////////////////////////////////////////////////////
+TEST_F(BridgeWalletTests, ForkWO_Imports)
+{
+   //the public data doesn't carry the imported keys, the wallet stays as is
+   auto walletId = createImportWallet(homedir,
+      {TestChain::privKeyAddrB, TestChain::privKeyAddrC});
+   const auto files = getWalletFileNames();
+   ASSERT_EQ(loadWallets(bridge_).size(), 1U);
+
+   auto [success, error] = forkWatchingOnly(walletId, {});
+   EXPECT_FALSE(success);
+   EXPECT_NE(error.find("imported keys"), std::string::npos) << error;
+   EXPECT_EQ(getWalletFileNames(), files);
+   EXPECT_FALSE(getWalletData(bridge_, walletId, {}).watchingOnly);
+}
+
+////////////////////////////////////////////////////////////////////////////////
+TEST_F(BridgeWalletTests, ForkWO_FileExists)
+{
+   auto wlt = createUsedWallet(
+      std::make_unique<Seeds::ClearTextSeed_Armory>(), {});
+   const std::string walletId = wlt->getID();
+   wlt.reset();
+   loadWallets(bridge_);
+
+   auto [success, woPath] = forkWatchingOnly(walletId, {});
+   ASSERT_TRUE(success) << woPath;
+   const auto files = getWalletFileNames();
+   ASSERT_EQ(files.size(), 2U);
+   const auto woTime = std::filesystem::last_write_time(woPath);
+
+   //the error says which file is in the way
+   auto [again, error] = forkWatchingOnly(walletId, {});
+   EXPECT_FALSE(again);
+   EXPECT_NE(error.find(woPath), std::string::npos) << error;
+   EXPECT_EQ(getWalletFileNames(), files);
+   EXPECT_EQ(std::filesystem::last_write_time(woPath), woTime);
+}
+
+////////////////////////////////////////////////////////////////////////////////
+TEST_F(BridgeWalletTests, ForkWO_ControlPassphrase)
+{
+   auto wlt = createUsedWallet(
+      std::make_unique<Seeds::ClearTextSeed_Armory>(), "privPass", "ctrlPass");
+   const std::string walletId = wlt->getID();
+   const auto wltName = wlt->getDbFilename().filename().string();
+   wlt.reset();
+   listWallets(bridge_);
+   ASSERT_TRUE(unlockWallet(wltName, "ctrlPass"));
+   ASSERT_EQ(loadWallets(bridge_).size(), 1U);
+
+   //the copy doesn't lose the control passphrase without a word
+   auto [noPass, error] = forkWatchingOnly(walletId, {});
+   EXPECT_FALSE(noPass);
+   EXPECT_NE(error.find("control passphrase"), std::string::npos) << error;
+   EXPECT_EQ(getWalletFileNames(), std::set<std::string>{wltName});
+
+   auto [success, woPath] = forkWatchingOnly(walletId, "woPass");
+   ASSERT_TRUE(success) << woPath;
+   ASSERT_TRUE(deleteWallet(walletId));
+
+   restartBridge();
+   ASSERT_TRUE(loadWallets(bridge_).empty());
+   ASSERT_TRUE(unlockWallet(woPath, "woPass"));
+   EXPECT_TRUE(loadWallets(bridge_).at(walletId).watchingOnly);
+}
+
+////////////////////////////////////////////////////////////////////////////////
+TEST_F(BridgeWalletTests, ForkWO_SameNameTwice)
+{
+   //the copy is loaded even if there was one with that name before
+   auto wlt = createUsedWallet(
+      std::make_unique<Seeds::ClearTextSeed_Armory>(), "privPass");
+   const std::string walletId = wlt->getID();
+   wlt.reset();
+   loadWallets(bridge_);
+   auto lookup = getAccounts(walletId).begin()->second.first;
+   auto lines = getWalletBackup(bridge_, walletId, "privPass",
+      Codec::Bridge::WalletBackup::Type::ARMORY200_A);
+
+   auto [success, woPath] = forkWatchingOnly(walletId, {});
+   ASSERT_TRUE(success) << woPath;
+   ASSERT_TRUE(deleteWallet(walletId));
+   ASSERT_TRUE(loadWallets(bridge_).at(walletId).watchingOnly);
+
+   //back to the full wallet, over the copy
+   restoreWallet(bridge_, lines, walletId,
+      Codec::Bridge::WalletBackup::Type::ARMORY200_A,
+      "privPass", 1ms, 0, true, lookup - 1);
+   std::filesystem::remove(woPath);
+   ASSERT_FALSE(getWalletData(bridge_, walletId, {}).watchingOnly);
+
+   auto [again, error] = forkWatchingOnly(walletId, {});
+   ASSERT_TRUE(again) << error;
+   ASSERT_TRUE(deleteWallet(walletId));
+   auto wallets = loadWallets(bridge_);
+   ASSERT_EQ(wallets.size(), 1U);
+   EXPECT_TRUE(wallets.at(walletId).watchingOnly);
+}
+
+////////////////////////////////////////////////////////////////////////////////
 TEST_F(BridgeWalletTests, Signer_FromTxSigCollect_Malformed)
 {
    //a valid USTX: one p2pkh input, one output
@@ -2455,6 +3180,68 @@ TEST_F(BridgeWalletTests, RequestThatThrows_GetsErrorReply)
    EXPECT_EQ(lastPushData(READHEX("0401020304"), success),
       READHEX("01020304"));
    EXPECT_TRUE(success);
+}
+
+////////////////////////////////////////////////////////////////////////////////
+TEST_F(BridgeWalletTests, ServiceRequests_NoDb)
+{
+   /*
+   Without a db connection, a broadcast gets a broadcast error that says so,
+   the fee schedule and the node status an error reply.
+   */
+   auto rawTx = READHEX(
+      "01000000011111111111111111111111111111111111111111111111111111111111"
+      "1111110000000000ffffffff01e803000000000000015100000000");
+   auto txHash = BtcUtils::getHash256(rawTx);
+
+   using ServiceRequest = Codec::Bridge::BlockchainServiceRequest::Builder;
+   auto serviceError = [this](
+      const std::function<void(ServiceRequest&)>& setRequest)
+   {
+      uint64_t refId = rand();
+      capnp::MallocMessageBuilder message;
+      auto toBridge = message.initRoot<Codec::Bridge::ToBridge>();
+      toBridge.setReferenceId(refId);
+      auto req = toBridge.initService();
+      setRequest(req);
+      EXPECT_NO_THROW(pushRequest(bridge_, serializeCapnp(message)));
+
+      auto resp = waitOnReplyFor(5s);
+      if (resp == nullptr) {
+         ADD_FAILURE() << "no reply";
+         return;
+      }
+      readFromBridge(resp, [refId](
+         Codec::Bridge::FromBridge::Reader fromBridge)
+      {
+         ASSERT_EQ(fromBridge.which(), Codec::Bridge::FromBridge::REPLY);
+         EXPECT_EQ(fromBridge.getReply().getReferenceId(), refId);
+         EXPECT_FALSE(fromBridge.getReply().getSuccess());
+      });
+   };
+   serviceError([](ServiceRequest& req) {
+      req.setGetFeeSchedule("CONSERVATIVE");
+   });
+   serviceError([](ServiceRequest& req) {
+      req.setGetNodeStatus();
+   });
+
+   for (bool viaRpc : {false, true}) {
+      broadcastTx(bridge_, rawTx, viaRpc);
+      auto resp = waitOnReplyFor(5s);
+      ASSERT_NE(resp, nullptr);
+      readFromBridge(resp, [&txHash](
+         Codec::Bridge::FromBridge::Reader fromBridge)
+      {
+         ASSERT_EQ(fromBridge.which(), Codec::Bridge::FromBridge::NOTIFICATION);
+         auto notif = fromBridge.getNotification();
+         ASSERT_EQ(notif.which(), Codec::Bridge::Notification::BROADCAST_ERROR);
+         auto error = notif.getBroadcastError();
+         EXPECT_EQ(error.getCode(), (int)ArmoryErrorCodes::ErrorUnknown);
+         auto hash = error.getTxHash();
+         EXPECT_EQ(BinaryData(hash.begin(), hash.end()), txHash);
+      });
+   }
 }
 
 ////////////////////////////////////////////////////////////////////////////////

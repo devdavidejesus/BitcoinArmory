@@ -20,9 +20,9 @@
 #include <btc/hash.h>
 #include <btc/ripemd160.h>
 #include <btc/ctaes.h>
-#include <btc/hmac.h>
 #include <btc/random.h>
 #include <btc/aes256_cbc.h>
+#include <hkdf.h>
 
 std::once_flag contexFlag;
 
@@ -702,6 +702,14 @@ BinaryData ECDSA::verifyBitcoinMessage(
    const BinaryDataRef& msg,
    const BinaryDataRef& sig)
 {
+   //1 byte header (27 to 34) followed by the 64 bytes compact sig
+   if (sig.getSize() != 65) {
+      throw std::runtime_error("invalid message signature size");
+   }
+   if (*sig.getPtr() < 27 || *sig.getPtr() > 34) {
+      throw std::runtime_error("invalid message signature header");
+   }
+
    //prepend message
    BinaryWriter msgToSign;
    msgToSign.put_var_int(bitcoinMessageMagic.size());
@@ -721,8 +729,8 @@ BinaryData ECDSA::verifyBitcoinMessage(
    bool compressed = ((*sig.getPtr() - 27) & 4) != 0;
    int recid = (*sig.getPtr() - 27) & 3;
 
-   size_t outlen;
-   outlen = compressed ? 33 : 65;
+   //libbtc always returns the compressed pubkey
+   size_t outlen = 33;
    BinaryData pubkey;
    pubkey.resize(outlen);
 
@@ -732,6 +740,9 @@ BinaryData ECDSA::verifyBitcoinMessage(
    }
 
    //return the pubkey, caller will check vs expected address
+   if (!compressed) {
+      return uncompressPoint(pubkey.getRef());
+   }
    return pubkey;
 }
 
@@ -750,7 +761,7 @@ void Hash::getSha256(BinaryDataRef bdr, uint8_t* digest)
 
 void Hash::getHMAC256(BinaryDataRef data, BinaryDataRef msg, uint8_t* digest)
 {
-   hmac_sha256(
+   hmac_sha256_mt(
       data.getPtr(), data.getSize(),
       msg.getPtr(), msg.getSize(),
       digest);
@@ -763,7 +774,7 @@ void Hash::getSha512(BinaryDataRef bdr, uint8_t* digest)
 
 void Hash::getHMAC512(BinaryDataRef data, BinaryDataRef msg, uint8_t* digest)
 {
-   hmac_sha512(
+   hmac_sha512_mt(
       data.getPtr(), data.getSize(),
       msg.getPtr(), msg.getSize(),
       digest);

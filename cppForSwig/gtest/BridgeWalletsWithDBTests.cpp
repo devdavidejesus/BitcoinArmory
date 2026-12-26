@@ -182,6 +182,73 @@ TEST_F(BridgeWalletsWithDBTests, Connect)
    }
 }
 
+TEST_F(BridgeWalletsWithDBTests, MigratedImports)
+{
+   //legacy wallet with imported keys that have coins
+   const std::string wltId{"28m472Xbm"sv};
+   const std::string importsAccId{"00001200"sv};
+   const std::string fileName{"armory_28m472Xbm_.wallet"sv};
+   const std::set<BinaryData> privKeys{
+      TestChain::privKeyAddrB, TestChain::privKeyAddrC,
+      TestChain::privKeyAddrD, TestChain::privKeyAddrE};
+   writeUnencryptedLegacyWallet(homedir_ / fileName);
+   for (const auto& privKey : privKeys) {
+      addLegacyImport(homedir_ / fileName, SecureBinaryData{privKey});
+   }
+
+   {
+      Bridge::WalletManager mgr{homedir_, nullptr};
+      mgr.listWallets();
+      mgr.migrateWallet(fileName,
+         [](const std::set<Wallets::EncryptionKeyId>&)->Passphrase::Result
+         { return { {}, false }; },
+         Wallets::IO::CreateWalletParams{
+            homedir_,
+            {1ms, 0, SecureBinaryData::fromString("newpass")},
+            {1ms, 0, {}}, nullptr, 0
+         });
+   }
+
+   listWallets(bridge_);
+   ASSERT_TRUE(stageWallet(bridge_, walletId_, false));
+   loadWallets(bridge_);
+   EXPECT_EQ(getWalletAccountIds(bridge_, wltId),
+      (std::set<std::string>{legacyAccId, importsAccId}));
+   EXPECT_TRUE(checkHasImports(bridge_, wltId));
+   EXPECT_EQ(getWalletData(bridge_, wltId, importsAccId).addresses.size(), 4);
+   EXPECT_EQ(getWalletData(bridge_, wltId, legacyAccId).addresses.size(), 3);
+
+   WebSocketServer::initPeerStore({
+      homedir_ / SERVER_AUTH_PEER_FILENAME, authPeersPassLbd_});
+   startWSServer();
+
+   ASSERT_TRUE(connectToIp(bridge_, "127.0.0.1", 9001, serverPubkey_));
+   ASSERT_TRUE(registerWallets(bridge_));
+   theBDMt_->start(Config::DBSettings::initMode());
+   ASSERT_EQ(theBDMt_->bdm()->waitUntilReady(5s), BDMState::Ready);
+   ASSERT_EQ(goOnline(bridge_), 5);
+
+   auto balances = getAddrBalances(bridge_, wltId, importsAccId);
+   ASSERT_EQ(balances.size(), 4);
+   for (const auto& balPair : balances) {
+      const auto& addrBal = TestChain::testAddrBalances[5].at(balPair.first);
+      EXPECT_EQ(addrBal[0], balPair.second[0]);
+      EXPECT_EQ(addrBal[1], balPair.second[1]);
+      EXPECT_EQ(addrBal[2], balPair.second[2]);
+   }
+
+   //with another passphrase and as a list of keys, out of the bridge
+   ASSERT_TRUE(changeWalletPassphrase(bridge_, wltId, "newpass", "other"));
+   auto exported = exportPrivateKeys(
+      bridge_, wltId, "other", true, importsAccId);
+   ASSERT_TRUE(exported.success);
+   std::set<BinaryData> exportedKeys;
+   for (const auto& key : exported.keys) {
+      exportedKeys.emplace(key.privKey);
+   }
+   EXPECT_EQ(exportedKeys, privKeys);
+}
+
 TEST_F(BridgeWalletsWithDBTests, CycleConnection)
 {
    auto wltList = listWallets(bridge_);
@@ -1079,4 +1146,40 @@ TEST_F(BridgeWalletsWithDBTests, AddNewAddress)
       EXPECT_EQ(walletData.useCount, 4);
       EXPECT_EQ(walletData.lookup, 104);
    }
+}
+
+////////////////////////////////////////////////////////////////////////////////
+TEST_F(BridgeWalletsWithDBTests, NoGenesisBlock)
+{
+   //the db can't start without the genesis block: the client is told why
+   //before the db goes away
+   loadWallets(bridge_);
+   WebSocketServer::initPeerStore({
+      homedir_ / SERVER_AUTH_PEER_FILENAME, authPeersPassLbd_});
+   startWSServer();
+   ASSERT_TRUE(connectToIp(bridge_, "127.0.0.1", 9001, serverPubkey_));
+   ASSERT_TRUE(registerWallets(bridge_));
+
+   TestUtils::setBlocks({ "1", "2", "3" }, blk0dat_);
+   theBDMt_->start(Config::DBSettings::initMode());
+
+   std::string error;
+   bool disconnected = false;
+   while (!disconnected) {
+      auto reply = waitOnReply();
+      kj::ArrayPtr<const capnp::word> words(
+         reinterpret_cast<const capnp::word*>(reply->data.getPtr()),
+         reply->data.getSize() / sizeof(capnp::word));
+      capnp::FlatArrayMessageReader reader(words);
+      auto fromBridge = reader.getRoot<Codec::Bridge::FromBridge>();
+      ASSERT_EQ(fromBridge.which(), Codec::Bridge::FromBridge::NOTIFICATION);
+
+      auto notif = fromBridge.getNotification();
+      if (notif.which() == Codec::Bridge::Notification::ERROR) {
+         error = std::string{notif.getError()};
+      }
+      disconnected =
+         notif.which() == Codec::Bridge::Notification::DISCONNECTED;
+   }
+   EXPECT_NE(error.find("no genesis block"), std::string::npos) << error;
 }

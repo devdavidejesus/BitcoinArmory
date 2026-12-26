@@ -22,18 +22,20 @@ from qtdialogs.qtdialogs import NO_CHANGE
 from qtdialogs.DlgDispTxInfo import DlgDispTxInfo
 from qtdialogs.DlgConfirmSend import DlgConfirmSend
 from qtdialogs.MsgBoxCustom import MsgBoxCustom
+from qtdialogs.DlgUriCopyAndPaste import DlgUriCopyAndPaste
 
 from armoryengine.BDM import TheBDM, BDM_BLOCKCHAIN_READY
 from armoryengine.Transaction import UnsignedTransaction, getTxOutScriptType
 from armoryengine.CoinSelection import PyUnspentTxOut
 from ui.WalletFrames import SelectWalletFrame, LockboxSelectFrame
 from armoryengine.MultiSigUtils import createLockboxEntryStr
-from armoryengine.ArmoryUtils import MAX_COMMENT_LENGTH, getAddrByte, \
+from armoryengine.ArmoryUtils import MAX_COMMENT_LENGTH, \
    LOGEXCEPT, LOGERROR, LOGINFO, NegativeValueError, TooMuchPrecisionError, \
    str2coin, CPP_TXOUT_STDSINGLESIG, CPP_TXOUT_P2SH, coin2str, \
-   coin2str_approx, MIN_FEE_BYTE, getNameForAddrType, binary_to_hex, \
+   coin2str_approx, coin2strNZS, getNameForAddrType, binary_to_hex, \
    CPP_TXOUT_HAS_ADDRSTR, CPP_TXOUT_MULTISIG, script_to_p2sh_script, \
-   checkAddrStrValid
+   MIN_FEE_BYTE, HIGH_FEE_NODE_RATIO, HIGH_FEE_FLOOR, \
+   HIGH_FEE_BYTE, HIGH_FEE_AMOUNT_RATIO
 from armoryengine.Settings import TheSettings
 from armoryengine.AddressUtils import hash160_to_addrStr, addrTypeInSet, \
    addrStr_to_hash160, script_to_addrStr, getAddressTypeForOutputType, \
@@ -49,10 +51,7 @@ CS_USE_FULL_CUSTOM_LIST = 1
 CS_ADJUST_FEE           = 2
 CS_SHUFFLE_ENTRIES      = 4
 
-from armoryengine.AddressUtils import AddressEntryType_Default, \
-   AddressEntryType_P2PKH, AddressEntryType_P2PK, AddressEntryType_P2WPKH, \
-   AddressEntryType_Multisig, AddressEntryType_Uncompressed, \
-   AddressEntryType_P2SH, AddressEntryType_P2WSH
+from armoryengine.AddressUtils import AddressEntryType_Default
 
 ################################################################################
 class CoinSelectionInstance(object):
@@ -206,7 +205,9 @@ class SendBitcoinsFrame(ArmoryFrame):
       self.ttipSendChange = createToolTipWidget(\
             self.tr('Most transactions end up with oversized inputs and Armory will send '
             'the change to the next address in this wallet.  You may change this '
-            'behavior by checking this box.'))
+            'behavior by checking this box.<br><br>'
+            'Imported keys have no next address, their change goes to the '
+            'first input address.'))
       self.ttipFeedback = createToolTipWidget(\
             self.tr('Guarantees that no new addresses will be created to receive '
             'change. This reduces anonymity, but is useful if you '
@@ -242,16 +243,14 @@ class SendBitcoinsFrame(ArmoryFrame):
       # Created a standard wallet chooser frame. Pass the call back method
       # for when the user selects a wallet.
       if self.lbox is None:
-         coinControlCallback = self.coinControlUpdate if self.main.usermode == USERMODE.Expert else None
-         RBFcallback = self.RBFupdate if self.main.usermode == USERMODE.Expert else None
          self.frmSelectedWlt = SelectWalletFrame(parent, main,
             VERTICAL,
             self.wlt.dbId,
             wltIDList=self.wltIDList,
             selectWltCallback=self.setWallet, \
-            coinControlCallback=coinControlCallback,
+            coinControlCallback=self.coinControlUpdate,
             onlyOfflineWallets=self.onlyOfflineWallets,
-            RBFcallback=RBFcallback)
+            RBFcallback=self.RBFupdate)
       else:
          self.frmSelectedWlt = LockboxSelectFrame(\
             parent, main, VERTICAL, self.lbox.uniqueIDB58)
@@ -457,6 +456,10 @@ class SendBitcoinsFrame(ArmoryFrame):
       if not TheBDM.getState() == BDM_BLOCKCHAIN_READY:
          self.lblSummaryBal.setText('(available when online)', color='DisableFG')
       if self.main.usermode == USERMODE.Expert:
+         # don't carry the change address over from the previous wallet
+         self.edtChangeAddr.setText('')
+         self.chkRememberChng.setChecked(False)
+
          # Pre-set values based on settings
          chngBehave = wlt.getSetting('ChangeBehavior')
          chngAddr = wlt.getSetting('ChangeAddr')
@@ -472,14 +475,13 @@ class SendBitcoinsFrame(ArmoryFrame):
             self.radioSpecify.setChecked(True)
             self.toggleChngAddr(True)
             try:
-               validChngAddr = checkAddrStrValid(chngAddr)
-            except Exception:
-               # not a base58 address (bech32), or the helper failed
-               validChngAddr = False
-            if validChngAddr:
+               # raises on an invalid address
+               TheBridge.scriptUtils.getScrAddrForAddrStr(chngAddr)
                self.edtChangeAddr.setText(chngAddr)
                self.edtChangeAddr.setCursorPosition(0)
                self.chkRememberChng.setChecked(True)
+            except Exception:
+               LOGERROR(f'invalid change address in the settings: {chngAddr}')
          else:
             # Other option is "NewAddr" but in case there's an error, should run
             # this branch by default
@@ -722,6 +724,56 @@ class SendBitcoinsFrame(ArmoryFrame):
       return True
 
    #############################################################################
+   def getFeeWarnings(self, fee, feeByte, totalSend):
+      """
+      Rates are in sat/B. The node's estimates set the limits when there are
+      some, the fixed limits are for when there are none (e.g. offline).
+      """
+      nodeRates = self.feeDialog.nodeFeeRates
+      if nodeRates:
+         highRate = max(HIGH_FEE_NODE_RATIO * max(nodeRates), HIGH_FEE_FLOOR)
+         lowRate = min(MIN_FEE_BYTE, min(nodeRates))
+         highStr = self.tr(
+            f'The rate is high: your node estimates {max(nodeRates):.1f} '
+            'sat/B for a fast confirmation.')
+      else:
+         highRate = HIGH_FEE_BYTE
+         lowRate = MIN_FEE_BYTE
+         highStr = self.tr(f'The rate is high: it is over {highRate} sat/B.')
+
+      warnings = []
+      if feeByte > highRate:
+         warnings.append(highStr)
+      #the fee is rounded down to a satoshi, allow for it
+      elif feeByte < lowRate * 0.95:
+         warnings.append(self.tr(
+            'The rate is low: the transaction may never confirm, or not be '
+            'relayed at all.'))
+
+      #totalSend is 0 when there is only an OP_RETURN message
+      if totalSend > 0 and fee > totalSend * HIGH_FEE_AMOUNT_RATIO:
+         warnings.append(self.tr(
+            f'The fee is {100 * fee / totalSend:.0f}% of the amount you are '
+            'sending.'))
+      return warnings
+
+   #############################################################################
+   def confirmFee(self, fee, feeByte, totalSend):
+      warnings = self.getFeeWarnings(fee, feeByte, totalSend)
+      if not warnings:
+         return True
+
+      reply = QtWidgets.QMessageBox.warning(self, self.tr('Check the Fee'),
+         self.tr(
+            f'The fee of this transaction is <b>{coin2strNZS(fee)} BTC</b> '
+            f'({feeByte:.2f} sat/B).') +
+         '<br><br>' + '<br><br>'.join(warnings) + '<br><br>' +
+         self.tr('Do you want to use this fee?'),
+         QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No,
+         QtWidgets.QMessageBox.No)
+      return reply == QtWidgets.QMessageBox.Yes
+
+   #############################################################################
    def validateInputsGetUSTX(self, peek=False):
 
       self.freeOfErrors = True
@@ -846,34 +898,9 @@ class SendBitcoinsFrame(ArmoryFrame):
       fee = self.coinSelection.getFlatFee()
       fee_byte = self.coinSelection.getFeeByte()
 
-      # Warn user of excessive fee specified
-      if peek == False:
-         feebyteStr = "%.2f" % fee_byte
-         if fee_byte > 10 * MIN_FEE_BYTE:
-            reply = QtWidgets.QMessageBox.warning(self, self.tr('Excessive Fee'), self.tr(
-               'Your transaction comes with a fee rate of <b>%s satoshis per byte</b>. '
-               '</br></br> '
-               'This is at least an order of magnitude higher than the minimum suggested fee rate of <b>%s satoshi/Byte</b>. '
-               '<br><br>'
-               'Are you <i>absolutely sure</i> that you want to send with this '
-               'fee? If you do not want to proceed with this fee rate, click "No".' % \
-                  (feebyteStr, str(MIN_FEE_BYTE))), QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No)
-
-            if not reply==QtWidgets.QMessageBox.Yes:
-               return False
-
-         elif fee_byte < MIN_FEE_BYTE:
-            reply = QtWidgets.QMessageBox.warning(self, self.tr('Insufficient Fee'), self.tr(
-               'Your transaction comes with a fee rate of <b>%s satoshi/Byte</b>. '
-               '</br><br> '
-               'This is lower than the suggested minimum fee rate of <b>%s satoshi/Byte</b>. '
-               '<br><br>'
-               'Are you <i>absolutely sure</i> that you want to send with this '
-               'fee? If you do not want to proceed with this fee rate, click "No".' % \
-                  (feebyteStr, str(MIN_FEE_BYTE))), QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No)
-
-            if not reply==QtWidgets.QMessageBox.Yes:
-               return False
+      # One question at most about the fee
+      if not peek and not self.confirmFee(fee, fee_byte, totalSend):
+         return False
 
       if len(utxoSelect) == 0:
          QtWidgets.QMessageBox.critical(self, self.tr('Coin Selection Error'), self.tr(
@@ -891,8 +918,12 @@ class SendBitcoinsFrame(ArmoryFrame):
       self.changeScript = ''
       self.selectedBehavior = ''
       if totalChange > 0:
-         script,behavior = self.determineChangeScript(
+         changeInfo = self.determineChangeScript(
             utxoSelect, scriptValPairs, peek)
+         if changeInfo is None:
+            # the user has been told already
+            return False
+         script,behavior = changeInfo
          self.changeScript = script
          self.selectedBehavior = behavior
          scriptValPairs.append([self.changeScript, totalChange])
@@ -1093,19 +1124,11 @@ class SendBitcoinsFrame(ArmoryFrame):
       if len(scriptValPairs) == 0:
          raise Exception("cannot calculate change without at least one recipient")
 
-      def getAddr(typeStr):
-         typeInt = AddressEntryType_Default
-         if typeStr == 'P2PKH':
-            typeInt = AddressEntryType_P2PKH
-         elif typeStr == 'P2SH-P2WPKH':
-            typeInt = AddressEntryType_P2SH + AddressEntryType_P2WPKH
-         elif typeStr == 'P2SH-P2PK':
-            typeInt = AddressEntryType_P2SH + AddressEntryType_P2PK
-
+      def getAddr(addrType):
          if peek:
-            addrObj = self.wlt.peekChangeAddr(typeInt)
+            addrObj = self.wlt.peekChangeAddr(addrType)
          else:
-            addrObj = self.wlt.getNewChangeAddr(typeInt)
+            addrObj = self.wlt.getNewChangeAddr(addrType)
          return addrObj
 
       changeType = self.wlt.getDefaultChangeType()
@@ -1153,13 +1176,19 @@ class SendBitcoinsFrame(ArmoryFrame):
       changeAddrStr = ''
       changeAddr160 = ''
 
-      selectedBehavior = 'NewAddr' if self.lbox is None else 'Feedback'
+      # The imports account has no chain to get a new address from
+      noNewAddr = self.lbox is None and not self.wlt.getAddressTypes()
+      selectedBehavior = 'NewAddr'
+      if self.lbox is not None or noNewAddr:
+         selectedBehavior = 'Feedback'
 
       if not self.main.usermode == USERMODE.Expert or \
          not self.chkDefaultChangeAddr.isChecked():
          # Default behavior for regular wallets is 'NewAddr', but for lockboxes
          # the default behavior is "Feedback" (send back to the original addr
-         if self.lbox is None:
+         if noNewAddr:
+            changeScript  = utxoList[0].getScript()
+         elif self.lbox is None:
             changeAddrObj = self.getDefaultChangeAddress(scriptValPairs, peek)
             changeAddr160 = changeAddrObj.getAddr160()
             changeScript  = TheBridge.scriptUtils.getTxOutScriptForScrAddr(\
@@ -1528,12 +1557,8 @@ class SendBitcoinsFrame(ArmoryFrame):
          plainStr = createLockboxEntryStr(prefill.get('lockbox',''))
          self.addOneRecipient(None, amount, message, None, plainStr)
       else:
-         addrStr = prefill.get('address','')
-         atype, addr160 = addrStr_to_hash160(addrStr)
-         if atype == getAddrByte():
-            self.addOneRecipient(addr160, amount, message, label)
-         else:
-            self.addOneRecipient(None, amount, message, label, plainText=addrStr)
+         self.addOneRecipient(None, amount, message, label,
+            plainText=prefill.get('address',''))
 
    ############################################################################# 
    def prefillFromBatch(self, txBatchStr):
@@ -1676,7 +1701,9 @@ class SendBitcoinsFrame(ArmoryFrame):
          self.frmSelectedWlt.useAllCCList = True
          self.frmSelectedWlt.updateOnCoinControl()
       except:
-         utxolist, balance = findUtxo(self.wlt.getRBFTxOutList())
+         #at least one is spent by a zc, the others can be mined utxos
+         utxolist, balance = findUtxo(
+            [*self.wlt.getFullUTXOList(), *self.wlt.getRBFTxOutList()])
          self.frmSelectedWlt.customUtxoList = utxolist
          self.frmSelectedWlt.altBalance = balance
          self.frmSelectedWlt.updateOnRBF(True) 

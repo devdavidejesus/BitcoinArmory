@@ -145,7 +145,7 @@ namespace BridgeTestUtils {
    extern std::mutex commsMutex;
    extern std::deque<MsgPtr> replyQueue;
    extern std::condition_variable commsCV;
-   MsgPtr waitOnReply();
+   MsgPtr waitOnReply(bool skipStatus=true);
    MsgPtr waitOnReplyFor(std::chrono::milliseconds timeout);
 
    void pushRequest(std::shared_ptr<Bridge::CppBridge> bridge,
@@ -314,6 +314,23 @@ namespace BridgeTestUtils {
       const std::string& expectedWltId, Codec::Bridge::WalletBackup::Type backupType,
       const std::string& passphrase, std::chrono::milliseconds targetMs, uint32_t targetMB,
       bool merge, unsigned expectedLookup);
+
+   /*
+   Rewrites input_files/legacy.wallet to path the way Armory 0.96 does when it
+   removes the encryption of a wallet, or when it forks a watching only copy.
+   Returns the private keys of the address chain, by address hash.
+   */
+   std::map<BinaryData, SecureBinaryData> writeUnencryptedLegacyWallet(
+      const std::filesystem::path& path, bool watchingOnly=false);
+
+   /*
+   Adds an imported key to a legacy wallet file, as Armory 0.96 does. It is
+   encrypted if there is a passphrase, which has to be the wallet's. Returns
+   the address hash.
+   */
+   BinaryData addLegacyImport(const std::filesystem::path& path,
+      const SecureBinaryData& privKey, const std::string& passphrase={},
+      bool watchingOnly=false, int64_t chainIndex=-2);
 
    std::map<std::string, WalletData> loadWallets(
       std::shared_ptr<Bridge::CppBridge> bridge);

@@ -233,6 +233,8 @@ namespace Armory
          void importWallet(const std::filesystem::path&, MessageId);
          void forkWatchingOnly(const Wallets::WalletId&,
             const PromptId&, MessageId);
+         void signMessage(const Wallets::WalletId&, const BinaryData& scrAddr,
+            const BinaryData& message, const PromptId&, MessageId);
          void exportKeys(const Wallets::WalletId&,
             const Wallets::AddressAccountId&, bool,
             const PromptId&, MessageId);
@@ -287,6 +289,8 @@ namespace Armory
 
          //utils
          BinaryData getHash160(const BinaryDataRef&, MessageId) const;
+         BinaryData verifyMessage(const BinaryData& scrAddr,
+            const BinaryData& message, const BinaryData& sig, MessageId) const;
          void broadcastTxs(const std::vector<BinaryData>&, bool);
          BinaryData getTxOutScriptForScrAddr(const BinaryData&, MessageId) const;
          BinaryData getAddrStrForScrAddr(const BinaryData&, MessageId) const;
@@ -303,6 +307,10 @@ namespace Armory
 
          //sanity checks
          bool isOffline(void) const;
+
+         //throws when there is no usable db connection
+         std::shared_ptr<AsyncClient::BlockDataViewer> getValidBdvPtr(
+            void) const;
 
          //wallet misc
          void getUnlockTime(const Wallets::WalletId&, MessageId) const;

@@ -10,7 +10,7 @@ import os
 import errno
 import socket
 from armoryengine.ArmoryUtils import LOGDEBUG, LOGERROR, LOGWARN, LOGINFO, \
-   OS_WINDOWS
+   LOGEXCEPT, OS_WINDOWS
 from armoryengine.BinaryPacker import BinaryPacker, \
    UINT32, UINT8, BINARY_CHUNK, VAR_INT
 from struct import unpack
@@ -18,14 +18,19 @@ import atexit
 import threading
 import base64
 import subprocess
+from types import SimpleNamespace
 
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, FIRST_COMPLETED, \
+   wait as waitOnFutures
 
 from armoryengine.ArmoryUtils import PassphraseError
 from armoryengine.BIP15x import \
    BIP15xConnection, AEAD_THRESHOLD_BEGIN, AEAD_Error, \
    CHACHA20POLY1305MAXPACKETSIZE
 BRIDGE_CLIENT_HEADER = 1
+
+#exit code of a bridge that found another one on its datadir, see BridgeMain.cpp
+BRIDGE_EXIT_DIR_IN_USE = 17
 
 import sys
 
@@ -50,6 +55,13 @@ def findCapnpSchemaDir() -> str:
 sys.path.append(findCapnpSchemaDir())
 
 import capnp
+
+#The schemas import capnp's own c++.capnp. The pycapnp wheels carry it, but when
+#pip builds pycapnp from source, it only looks for it in /usr/include and
+#/usr/local/include, and Homebrew uses another folder on Apple Silicon.
+if sys.platform == 'darwin':
+   sys.path.append('/opt/homebrew/include')
+
 import Bridge_capnp as Bridge
 import Types_capnp as Types
 
@@ -59,6 +71,10 @@ import Types_capnp as Types
 ##
 ################################################################################
 class BridgeError(Exception):
+   pass
+
+################################################################################
+class BridgeDirInUseError(BridgeError):
    pass
 
 ################################################################################
@@ -134,6 +150,9 @@ class BridgeSocket(object):
       self.run = False
       self.rwLock = None
       self._notificationHandler = None
+      self._bridgeGoneHandler = None
+      self.bridgeGone = False
+      self.stopping = False
 
       import random
       self.port = random.randint(50000, 60000)
@@ -154,6 +173,7 @@ class BridgeSocket(object):
       self.run = True
       self.rwLock = threading.Lock()
 
+      self.setupListenSocket()
       self.executor = ThreadPoolExecutor(max_workers=2)
       listenFut = self.executor.submit(self.listenOnBridge)
 
@@ -162,7 +182,20 @@ class BridgeSocket(object):
       os.environ['BRIDGE_PORT'] = str(self.port)
       self.processFut = self.executor.submit(self.spawnBridge, stringArgs)
 
-      #block until listen socket receives bridge connection
+      #block until listen socket receives bridge connection, or the bridge
+      #exits without making one
+      waitOnFutures([listenFut, self.processFut], return_when=FIRST_COMPLETED)
+      if not listenFut.done():
+         self.run = False
+         #nobody will connect anymore, do it ourselves to end the listen thread
+         socket.create_connection(("127.0.0.1", self.port)).close()
+         listenFut.result().close()
+         self.listenSocket.close()
+
+         exitCode = self.processFut.result()
+         if exitCode == BRIDGE_EXIT_DIR_IN_USE:
+            raise BridgeDirInUseError("another bridge is using the datadir")
+         raise BridgeError(f"CppBridge exited at startup, code: {exitCode}")
       self.clientSocket = listenFut.result()
 
       #start socket read thread
@@ -175,6 +208,7 @@ class BridgeSocket(object):
    def stop(self):
       self.rwLock.acquire(True)
 
+      self.stopping = True
       self.run = False
       self.clientSocket.close()
       self.listenSocket.close()
@@ -184,18 +218,20 @@ class BridgeSocket(object):
 
    #############################################################################
    ## bridge management
-   def listenOnBridge(self):
+   def setupListenSocket(self):
       self.listenSocket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
       self.listenSocket.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR, 1)
       self.listenSocket.bind(("127.0.0.1", self.port))
       self.listenSocket.listen()
 
+   ####
+   def listenOnBridge(self):
       clientSocket, clientIP = self.listenSocket.accept()
       return clientSocket
 
    ####
    def spawnBridge(self, args: list):
-      subprocess.run([findCppBridgeBinary(), *args])
+      return subprocess.run([findCppBridgeBinary(), *args]).returncode
 
    #############################################################################
    ## socket write
@@ -229,7 +265,7 @@ class BridgeSocket(object):
       needsReply=True, callback: callable=None, cbArgs: list=[],
       msgType = BRIDGE_CLIENT_HEADER):
 
-      if self.run == False:
+      if self.run == False and not self.bridgeGone:
          return None
 
       #serialize payload
@@ -242,36 +278,38 @@ class BridgeSocket(object):
       bp.put(BINARY_CHUNK, payload)
 
       #grab read write lock
-      self.rwLock.acquire(True)
+      with self.rwLock:
+         if self.bridgeGone:
+            raise BridgeError("the bridge isn't running anymore")
 
-      #encrypt
-      encryptedPayloads = self.encryptPayload(bp.getBinaryString())
+         #encrypt
+         encryptedPayloads = self.encryptPayload(bp.getBinaryString())
 
-      if callback != None:
-         #set callable in response dict
-         wrapper = CallbackWrapper(callback, cbArgs)
-         self.responseDict[payloadId] = wrapper
+         if callback != None:
+            #set callable in response dict
+            wrapper = CallbackWrapper(callback, cbArgs)
+            self.responseDict[payloadId] = wrapper
 
-      elif needsReply:
-         #instantiate prom/future object and set in response dict
-         fut = PyPromFut()
-         self.responseDict[payloadId] = fut
+         elif needsReply:
+            #instantiate prom/future object and set in response dict
+            fut = PyPromFut()
+            self.responseDict[payloadId] = fut
 
-      #send over the wire, may have 2 payloads if we triggered a rekey
-      for p in encryptedPayloads:
-         self.clientSocket.sendall(p)
-
-      #return future to caller
-      self.rwLock.release()
+         #send over the wire, may have 2 payloads if we triggered a rekey
+         try:
+            for p in encryptedPayloads:
+               self.clientSocket.sendall(p)
+         except OSError as e:
+            self.responseDict.pop(payloadId, None)
+            raise BridgeError(f"can't reach the bridge: {e}")
 
       if callback == None and needsReply:
          return fut
 
    ####
    def sendToBridgeRaw(self, msg):
-      self.rwLock.acquire(True)
-      self.clientSocket.sendall(msg)
-      self.rwLock.release()
+      with self.rwLock:
+         self.clientSocket.sendall(msg)
 
    #############################################################################
    ## socket read
@@ -280,7 +318,10 @@ class BridgeSocket(object):
       fullSize = payloadSize
       while len(payload) < fullSize:
          try:
-            payload += self.clientSocket.recv(payloadSize)
+            data = self.clientSocket.recv(payloadSize)
+            if not data:
+               raise BridgeError("the bridge closed the socket mid packet")
+            payload += data
             payloadSize = fullSize - len(payload)
          except socket.error as e:
             err = e.args[0]
@@ -288,18 +329,42 @@ class BridgeSocket(object):
                LOGDEBUG('No data available from socket.')
                continue
             else:
-               LOGERROR("Socket error: %s" % str(e))
-               break
+               raise BridgeError(f"socket error mid packet: {e}")
       return payload
 
    ####
    def readBridgeSocket(self):
+      try:
+         self.processBridgeSocket()
+      except Exception:
+         LOGEXCEPT("the bridge socket thread failed")
+      if self.stopping:
+         return
+
+      #The bridge is gone and we didn't ask for it. Whoever waits on a reply
+      #won't get one, fail these or the GUI hangs.
+      with self.rwLock:
+         self.bridgeGone = True
+         self.run = False
+         pending = list(self.responseDict.values())
+         self.responseDict.clear()
+      LOGERROR("lost the bridge")
+      failedReply = SimpleNamespace(success=False, error="lost the bridge")
+      for replyHandler in pending:
+         if isinstance(replyHandler, PyPromFut):
+            replyHandler.setVal(failedReply)
+         else:
+            replyHandler.execute(failedReply)
+      if self._bridgeGoneHandler is not None:
+         self._bridgeGoneHandler()
+
+   ####
+   def processBridgeSocket(self):
       while self.run is True:
          #wait for data on the socket
          try:
             response = self.clientSocket.recv(self.recvLen)
-
-            if len(response) < self.recvLen:
+            if not response:
                break
          except socket.error as e:
             err = e.args[0]
@@ -310,6 +375,9 @@ class BridgeSocket(object):
                LOGERROR("Socket error: %s" % str(e))
                self.run = False
                break
+
+         #a read can return less than what was asked for
+         response += self.pollRecv(self.recvLen - len(response))
 
          #if channel is established, incoming data is encrypted
          if self.bip15xConnection.encrypted():
@@ -403,6 +471,9 @@ class BridgeSocket(object):
 
    def setNotificationHandler(self, handler):
       self._notificationHandler = handler 
+
+   def setBridgeGoneHandler(self, handler):
+      self._bridgeGoneHandler = handler
 
 ################################################################################
 ##
@@ -768,6 +839,19 @@ class BlockchainUtils(ProtoWrapper):
       return reply.utils.getHash160
 
    ####
+   def verifyMessage(self, scrAddr: bytes, message: bytes,
+      signature: bytes) -> bool:
+      packet = Bridge.ToBridge.new_message()
+      method = packet.init("utils").init("verifyMessage")
+      method.scrAddr = scrAddr
+      method.message = message
+      method.signature = signature
+
+      fut = self.send(packet)
+      reply = fut.getVal()
+      return reply.utils.verifyMessage
+
+   ####
    def generateRandomHex(self, size: int):
       packet = Bridge.ToBridge.new_message()
       packet.init("utils").generateRandomHex = size
@@ -1011,6 +1095,16 @@ class BridgeWalletWrapper(ProtoWrapper):
       self.send(packet, callback=callbackFunc)
 
    ####
+   def signMessage(self, scrAddr: bytes, message: bytes,
+      callback: callable, unlockHandler):
+      packet = self._getPacket()
+      method = packet.wallet.init("signMessage")
+      method.scrAddr = scrAddr
+      method.message = message
+      method.promptId = unlockHandler.promptId
+      self.send(packet, callback=callback)
+
+   ####
    def setAddressTypeFor(self, assetId, addrType):
       packet = self._getPacket()
       method = packet.wallet.init("setAddressTypeFor")
@@ -1105,6 +1199,15 @@ class BridgeWalletWrapper(ProtoWrapper):
       return reply.wallet.getAddress
 
    ####
+   def getAccountIds(self):
+      packet = self._getPacket(omitAccountId=True)
+      packet.wallet.getAccountIds = None
+
+      fut = self.send(packet)
+      reply = fut.getVal()
+      return list(reply.wallet.getAccountIds)
+
+   ####
    def getData(self):
       packet = self._getPacket()
 
@@ -1114,6 +1217,15 @@ class BridgeWalletWrapper(ProtoWrapper):
       fut = self.send(packet)
       reply = fut.getVal()
       return reply.wallet.getData
+
+   ####
+   def getLedgerDelegateId(self):
+      packet = self._getPacket()
+      packet.wallet.getLedgerDelegateId = None
+
+      fut = self.send(packet)
+      reply = fut.getVal()
+      return reply.wallet.getLedgerDelegateId
 
    ####
    def getLedgerDelegateIdForScrAddr(self, scrAddr: bytes):
@@ -1141,6 +1253,25 @@ class BridgeWalletWrapper(ProtoWrapper):
       else:
          changeRequest.control = None
       self.send(packet, callback=callback)
+
+   ####
+   def forkWatchingOnly(self) -> str:
+      """
+      Make a watching-only copy of the wallet, next to its own file. The bridge
+      reads the copy back before it replies with its path.
+      """
+      #no passphrase on the file itself, as for the wallets the GUI creates
+      prompt = PeersDbCallback(None, None,
+         lambda handler, _: handler.replySetPassphrase('', kdfTargetMs=250),
+         None)
+      packet = self._getPacket()
+      packet.wallet.forkWatchingOnly = prompt.promptId
+
+      fut = self.send(packet)
+      reply = fut.getVal(nothrow=True)
+      if reply.success == False:
+         raise BridgeError(reply.error)
+      return reply.wallet.forkWatchingOnly
 
    ####
    def hasImports(self):
@@ -1636,20 +1767,6 @@ class ArmoryBridge(object):
       msgType=BRIDGE_CLIENT_HEADER):
       return self.bridgeSocket.sendToBridgeProto(msg,
          needsReply, callback, cbArgs, msgType)
-
-   #############################################################################
-   def getHistoryForWalletSelection(self, wltIDList, order):
-      packet = Bridge.ToBridge.new_message()
-      packet.method = BridgeProto_pb2.getHistoryForWalletSelection
-      packet.stringArgs.append(order)
-      for wltID in wltIDList:
-         packet.stringArgs.append(wltID)
-
-      fut = self.send(packet)
-      socketResponse = fut.getVal()
-      response = BridgeProto_pb2.BridgeLedgers()
-      response.ParseFromString(socketResponse)
-      return response
 
 ################################################################################
 class CallbackWrapper(object):

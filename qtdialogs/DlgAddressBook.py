@@ -15,14 +15,16 @@ from qtpy import QtCore, QtGui, QtWidgets
 from armorymodels import AllWalletsDispModel, WLTVIEWCOLS, \
    SentToAddrBookModel, SentAddrSortProxy, ADDRBOOKCOLS, \
    WalletAddrDispModel, WalletAddrSortProxy, ADDRESSCOLS
-from armoryengine.ArmoryUtils import DEFAULT_RECEIVE_TYPE, P2SHBYTE
-from armoryengine.AddressUtils import addrStr_to_hash160
+from armoryengine.ArmoryUtils import DEFAULT_RECEIVE_TYPE, \
+   IS_TEST_NETWORK, binary_to_hex
+from armoryengine.CppBridge import TheBridge
 from armoryengine.MultiSigUtils import isBareLockbox, isP2SHLockbox
 from armoryengine.Settings import TheSettings
 
 from qtdialogs.qtdefines import QRichLabel, tightSizeStr, STRETCH, \
    initialColResize, USERMODE, HLINE, makeHorizFrame, restoreTableView, \
    saveTableView, createToolTipWidget
+from qtdialogs.DlgNewAddress import canGetNewAddress
 from qtdialogs.DlgSetComment import DlgSetComment
 from qtdialogs.ArmoryDialog import ArmoryDialog
 
@@ -446,8 +448,7 @@ class DlgAddressBook(ArmoryDialog):
 
       if dialog.exec_():
          newComment = str(dialog.edtComment.text())
-         addr160 = addrStr_to_hash160(self.selectedAddr)[1]
-         wlt.setComment(addr160, newComment)
+         wlt.setComment(self.getHashForAddrStr(self.selectedAddr), newComment)
 
    #############################################################################
    def getSelectedLBID(self):
@@ -477,7 +478,7 @@ class DlgAddressBook(ArmoryDialog):
 
          # Disable Bare multisig if mainnet and N>3
          lb = self.main.getLockboxByID(selectedLockBoxId)
-         if lb.N>3 and not USE_TESTNET and not USE_REGTEST:
+         if lb.N>3 and not IS_TEST_NETWORK:
             self.useBareMultiSigCheckBox.setEnabled(False)
             self.useBareMultiSigCheckBox.setChecked(False)
             self.useBareMultiSigCheckBox.setToolTip(self.tr(
@@ -499,12 +500,13 @@ class DlgAddressBook(ArmoryDialog):
          dialog = DlgSetComment(self, self.main, self.selectedCmmt, self.tr('Change Address Comment'))
       if dialog.exec_():
          newComment = str(dialog.edtComment.text())
-         addr160 = addrStr_to_hash160(self.selectedAddr)[1]
-         wlt.setComment(addr160, newComment)
+         wlt.setComment(self.getHashForAddrStr(self.selectedAddr), newComment)
 
    #############################################################################
    def acceptWltSelection(self):
       wlt = self.main.wallets.getByIndex(self.selectedWltIndex)
+      if not canGetNewAddress(wlt, self):
+         return
       addrObj = wlt.getNextUnusedAddress()
       self.target.setText(addrObj.getAddressString())
       self.target.setCursorPosition(0)
@@ -556,6 +558,15 @@ class DlgAddressBook(ArmoryDialog):
       return wlt.getAddrByHash160(addr160).binPublicKey65.toHexStr()
 
    #############################################################################
+   def getHashForAddrStr(self, addrStr):
+      if not addrStr:
+         # a script without an address
+         return b''
+
+      # drop the address type
+      return TheBridge.scriptUtils.getScrAddrForAddrStr(addrStr)[1:]
+
+   #############################################################################
    def showContextMenuTx(self, pos):
       menu = QtWidgets.QMenu(self.addrBookTxView)
       std = (self.main.usermode == USERMODE.Standard)
@@ -569,15 +580,12 @@ class DlgAddressBook(ArmoryDialog):
       action = menu.exec_(QtGui.QCursor.pos())
 
       if action == actionCopyAddr:
-         s = self.addrBookTxView.model().index(idx.row(), ADDRBOOKCOLS.Address).data().toString()
+         s = self.addrBookTxView.model().index(idx.row(), ADDRBOOKCOLS.Address).data()
       elif dev and action == actionCopyHash160:
-         s = str(self.addrBookTxView.model().index(idx.row(), ADDRBOOKCOLS.Address).data().toString())
-         atype, addr160 = addrStr_to_hash160(s)
-         if atype==P2SHBYTE:
-            LOGWARN('Copying Hash160 of P2SH address: %s' % s)
-         s = binary_to_hex(addr160)
+         s = binary_to_hex(self.getHashForAddrStr(
+            self.addrBookTxView.model().index(idx.row(), ADDRBOOKCOLS.Address).data()))
       elif action == actionCopyComment:
-         s = self.addrBookTxView.model().index(idx.row(), ADDRBOOKCOLS.Comment).data().toString()
+         s = self.addrBookTxView.model().index(idx.row(), ADDRBOOKCOLS.Comment).data()
       else:
          return
 
@@ -599,15 +607,12 @@ class DlgAddressBook(ArmoryDialog):
       action = menu.exec_(QtGui.QCursor.pos())
 
       if action == actionCopyAddr:
-         s = self.addrBookRxView.model().index(idx.row(), ADDRESSCOLS.Address).data().toString()
+         s = self.addrBookRxView.model().index(idx.row(), ADDRESSCOLS.Address).data()
       elif dev and action == actionCopyHash160:
-         s = str(self.addrBookRxView.model().index(idx.row(), ADDRESSCOLS.Address).data().toString())
-         atype, addr160 = addrStr_to_hash160(s)
-         if atype==P2SHBYTE:
-            LOGWARN('Copying Hash160 of P2SH address: %s' % s)
-         s = binary_to_hex(addr160)
+         s = binary_to_hex(self.getHashForAddrStr(
+            self.addrBookRxView.model().index(idx.row(), ADDRESSCOLS.Address).data()))
       elif action == actionCopyComment:
-         s = self.addrBookRxView.model().index(idx.row(), ADDRESSCOLS.Comment).data().toString()
+         s = self.addrBookRxView.model().index(idx.row(), ADDRESSCOLS.Comment).data()
       else:
          return
 

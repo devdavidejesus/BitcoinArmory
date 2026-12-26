@@ -6,6 +6,8 @@
 #                                                                              #
 ################################################################################
 import enum
+import os
+import tempfile
 
 from armoryengine.ArmoryUtils import LOGINFO, LOGWARN, LOGERROR
 from armoryengine.PyBtcWallet import PyBtcWallet
@@ -37,6 +39,50 @@ def determineWalletType(wlt):
       return WalletTypes.Crypt
    else:
       return WalletTypes.Plain
+
+################################################################################
+def copyWalletFile(walletId: str, wltPath: str, savePath: str):
+   """Digital backup of a wallet. Raises OSError and leaves an existing file as
+   it was if anything goes wrong"""
+   def read(path):
+      with open(path, 'rb') as f:
+         return f.read()
+
+   #whatever is in the wallets folder gets loaded, or is a wallet in use
+   savePath = os.path.realpath(savePath)
+   saveDir = os.path.dirname(savePath)
+   for path in (wltPath, os.path.realpath(wltPath)):
+      if os.path.samefile(os.path.dirname(path), saveDir):
+         raise OSError('Pick a folder other than the one Armory keeps its '
+            'wallets in.')
+
+   #the name of a wallet's db is its id, in the clear
+   wltId = walletId.encode()
+   if os.path.exists(savePath) and wltId not in read(savePath):
+      raise OSError(f'{savePath} is not a backup of this wallet, pick '
+         'another name.')
+
+   #the bridge can write at any time: it swaps the file, then wipes the old
+   #one. Without the id both reads could be of wiped files
+   for _ in range(20):
+      data = read(wltPath)
+      if wltId in data and data == read(wltPath):
+         break
+   else:
+      raise OSError('The wallet file keeps changing, try again later.')
+
+   fd, tmpPath = tempfile.mkstemp(prefix='armory_backup_', dir=saveDir)
+   try:
+      with open(fd, 'wb') as f:
+         f.write(data)
+         f.flush()
+         os.fsync(fd)
+      if read(tmpPath) != data:
+         raise OSError('The copy does not match the wallet file.')
+      os.replace(tmpPath, savePath)
+   except BaseException:
+      os.remove(tmpPath)
+      raise
 
 ################################################################################
 ## This class tracks and manages the wallets loaded by the application
@@ -198,6 +244,13 @@ class WalletMap(object):
          raise Exception(f"index {index} is too large")
       return self._dbIdList[index]['visible']
 
+   def toggleVisibility(self, index):
+      if index >= len(self._dbIdList):
+         raise Exception(f"index {index} is too large")
+      entry = self._dbIdList[index]
+      entry['visible'] = not entry['visible']
+      self._walletMap[entry['id']].setSetting('LedgerShow', entry['visible'])
+
    def updateVisibilityFilter(self,
       mode: WalletFilter=WalletFilter.SINGLE, index=None):
       for i in range(len(self._dbIdList)):
@@ -231,6 +284,12 @@ class WalletMap(object):
             wallet = self._walletMap[entry['id']]
             result.append((wallet.walletId, wallet.accountId))
       return result
+
+   ## wallet data ##
+   def syncWalletData(self, dbId: str):
+      # Not every refresh id belongs to a wallet
+      if dbId in self._walletMap:
+         self._walletMap[dbId].syncData()
 
    ## balances ##
    def updateBalanceAndCount(self):

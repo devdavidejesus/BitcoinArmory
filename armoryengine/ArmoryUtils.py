@@ -93,7 +93,9 @@ parser.add_option("--satoshi-rpcport", dest="satoshiRpcport",default=DEFAULT,typ
 parser.add_option("--dbdir",           dest="armoryDBDir",  default=DEFAULT, type='str',          help="Location to store blocks database (defaults to --datadir)")
 parser.add_option("--rpcport",         dest="rpcport",     default=DEFAULT, type="str",          help="RPC port for running armoryd.py")
 parser.add_option("--rpcbindaddr",     dest="rpcBindAddr", default="127.0.0.1", type="str",      help="IP Address to bind to for RPC.")
-parser.add_option("--testnet",         dest="testnet",     default=False,     action="store_true", help="Use the testnet protocol")
+parser.add_option("--testnet",         dest="testnet",     default=False,     action="store_true", help="Use the testnet3 protocol")
+parser.add_option("--testnet4",        dest="testnet4",    default=False,     action="store_true", help="Use the testnet4 protocol")
+parser.add_option("--signet",          dest="signet",      default=False,     action="store_true", help="Use the default signet protocol")
 parser.add_option("--regtest",         dest="regtest",     default=False,     action="store_true", help="Use the Regression Test Network protocol")
 parser.add_option("--offline",         dest="offline",     default=False,     action="store_true", help="Force Armory to run in offline mode")
 parser.add_option("--nettimeout",      dest="nettimeout",  default=2,         type="int",          help="Timeout for detecting internet connection at startup")
@@ -159,9 +161,16 @@ DONATION       = int(5000000)
 CENT          = int(1000000)
 UNINITIALIZED = None
 UNKNOWN       = -2
-MIN_TX_FEE    = 20000
+MIN_TX_FEE    = 2000 #default flat fee, 10 sat/B for a 200 bytes tx
 MIN_RELAY_TX_FEE = 20000
-MIN_FEE_BYTE = 200
+#fee rates, in sat/B
+MIN_FEE_BYTE = 1 #a lower rate may not be relayed
+DEFAULT_FEE_BYTE = 10 #manual rate, when the node has no estimate
+#Send asks about a fee over one of these
+HIGH_FEE_NODE_RATIO = 10 #times the node's fastest estimate, but
+HIGH_FEE_FLOOR = 50 #not under this rate
+HIGH_FEE_BYTE = 100 #when the node has no estimate
+HIGH_FEE_AMOUNT_RATIO = 0.1 #part of the amount sent
 MT_WAIT_TIMEOUT_SEC = 20
 DEFAULT_FEE_TYPE = "Auto"
 DEFAULT_CHANGE_TYPE = 'P2PKH'
@@ -271,8 +280,32 @@ for opt,val in CLI_OPTIONS.__dict__.items():
 # Use CLI args to determine testnet or not
 USE_TESTNET = CLI_OPTIONS.testnet
 
+# Use CLI args to determine testnet4 or not
+USE_TESTNET4 = CLI_OPTIONS.testnet4
+
+# Use CLI args to determine signet or not
+USE_SIGNET = CLI_OPTIONS.signet
+
 # Use CLI args to determine regtest or not
 USE_REGTEST = CLI_OPTIONS.regtest
+
+if [USE_TESTNET, USE_TESTNET4, USE_SIGNET, USE_REGTEST].count(True) > 1:
+   parser.error("--testnet, --testnet4, --signet and --regtest can't be combined")
+
+# Name of the network in use, for the GUI. Testnet is testnet3
+if USE_TESTNET:
+   NETWORK_NAME = 'Testnet'
+elif USE_TESTNET4:
+   NETWORK_NAME = 'Testnet4'
+elif USE_SIGNET:
+   NETWORK_NAME = 'Signet'
+elif USE_REGTEST:
+   NETWORK_NAME = 'Regtest'
+else:
+   NETWORK_NAME = 'Mainnet'
+
+# True on any network but mainnet
+IS_TEST_NETWORK = NETWORK_NAME != 'Mainnet'
 
 # Set default port for inter-process communication
 if CLI_OPTIONS.interport < 0:
@@ -311,7 +344,14 @@ BTC_HOME_DIR     = ''
 ARMORY_HOME_DIR  = ''
 ARMORY_DB_DIR    = ''
 DEFAULT_ADDR_TYPE= ''
-SUBDIR = 'testnet3' if USE_TESTNET else '' + 'regtest' if USE_REGTEST else ''
+
+# Subfolder of the network in the datadirs, the same in Armory and Bitcoin Core
+if USE_TESTNET:
+   SUBDIR = 'testnet3'
+elif IS_TEST_NETWORK:
+   SUBDIR = NETWORK_NAME.lower()
+else:
+   SUBDIR = ''
 
 if not CLI_OPTIONS.satoshiHome==DEFAULT:
    BTC_HOME_DIR = CLI_OPTIONS.satoshiHome
@@ -365,14 +405,15 @@ BLOCKCHAINS = {}
 BLOCKCHAINS[b'\xf9\xbe\xb4\xd9'] = "Main Network"
 BLOCKCHAINS[b'\xfa\xbf\xb5\xda'] = "Regression Test Network"
 BLOCKCHAINS[b'\x0b\x11\x09\x07'] = "Test Network (testnet3)"
+BLOCKCHAINS[b'\x1c\x16\x3f\x28'] = "Test Network (testnet4)"
+BLOCKCHAINS[b'\x0a\x03\xcf\x40'] = "Signet"
 
 NETWORKS = {}
 NETWORKS[b'\x00'] = "Main Network"
 NETWORKS[b'\x05'] = "Main Network"
-NETWORKS[b'\x6f'] = "Test Network"
-NETWORKS[b'\xc4'] = "Test Network"
-NETWORKS[b'\x6f'] = "Regtest Network"
-NETWORKS[b'\xc4'] = "Regtest Network"
+# All test networks share these
+NETWORKS[b'\x6f'] = f"{NETWORK_NAME} Network" if IS_TEST_NETWORK else "Test Network"
+NETWORKS[b'\xc4'] = NETWORKS[b'\x6f']
 NETWORKS[b'\x34'] = "Namecoin Network"
 
 # We disable wallet checks on ARM for the sake of resources (unless forced)
@@ -481,7 +522,7 @@ if not os.path.exists(ARMORY_DB_DIR):
    os.makedirs(ARMORY_DB_DIR)
 
 ##### MAIN NETWORK IS DEFAULT #####
-if not USE_TESTNET and not USE_REGTEST:
+if not IS_TEST_NETWORK:
    # TODO:  The testnet genesis tx hash can't be the same...?
    BITCOIN_PORT = 8333
    BITCOIN_RPC_PORT = 8332
@@ -501,10 +542,10 @@ if not USE_TESTNET and not USE_REGTEST:
    BLOCKEXPLORE_URL_TX   = 'https://blockstream.info/tx/%s'
    BLOCKEXPLORE_URL_ADDR = 'https://blockstream.info/address/%s'
 else:   
-   BITCOIN_PORT = 18444 if USE_REGTEST else 18333
-   BITCOIN_RPC_PORT = 18443 if USE_REGTEST else 18332
    ARMORY_RPC_PORT     = 18225
    if USE_TESTNET:
+      BITCOIN_PORT = 18333
+      BITCOIN_RPC_PORT = 18332
       MAGIC_BYTES  = b'\x0b\x11\x09\x07'
       GENESIS_BLOCK_HASH_HEX  = '43497fd7f826957108f4a30fd9cec3aeba79972084e90ead01ea330900000000'
       GENESIS_BLOCK_HASH      = 'CI\x7f\xd7\xf8&\x95q\x08\xf4\xa3\x0f\xd9\xce\xc3\xae\xbay\x97 \x84\xe9\x0e\xad\x01\xea3\t\x00\x00\x00\x00'
@@ -514,7 +555,29 @@ else:
 
       if usesDefaultDbPort:
          ARMORYDB_PORT = "19001"
+   elif USE_TESTNET4:
+      BITCOIN_PORT = 48333
+      BITCOIN_RPC_PORT = 48332
+      MAGIC_BYTES  = b'\x1c\x16\x3f\x28'
+      GENESIS_BLOCK_HASH_HEX  = '43f08bdab050e35b567c864b91f47f50ae725ae2de53bcfbbaf284da00000000'
+      GENESIS_TX_HASH_HEX     = '4e7b2b9128fe0291db0693af2ae418b767e657cd407e80cb1434221eaea7a07a'
+      ARMORYDB_DEFAULT_PORT = "19003"
+
+      if usesDefaultDbPort:
+         ARMORYDB_PORT = "19003"
+   elif USE_SIGNET:
+      BITCOIN_PORT = 38333
+      BITCOIN_RPC_PORT = 38332
+      MAGIC_BYTES  = b'\x0a\x03\xcf\x40'
+      GENESIS_BLOCK_HASH_HEX  = 'f61eee3b63a380a477a063af32b2bbc97c9ff9f01f2c4225e973988108000000'
+      GENESIS_TX_HASH_HEX     = '3ba3edfd7a7b12b27ac72c3e67768f617fc81bc3888a51323a9fb8aa4b1e5e4a'
+      ARMORYDB_DEFAULT_PORT = "19004"
+
+      if usesDefaultDbPort:
+         ARMORYDB_PORT = "19004"
    else:
+      BITCOIN_PORT = 18444
+      BITCOIN_RPC_PORT = 18443
       MAGIC_BYTES  = b'\xfa\xbf\xb5\xda'
       GENESIS_BLOCK_HASH_HEX  = '06226e46111a0b59caaf126043eb5bbf28c34f3a5e332a1fc7b2b73cf188910f'
       GENESIS_BLOCK_HASH      = '\x06\x22\x6e\x46\x11\x1a\x0b\x59\xca\xaf\x12\x60\x43\xeb\x5b\xbf\x28\xc3\x4f\x3a\x5e\x33\x2a\x1f\xc7\xb2\xb7\x3c\xf1\x88\x91\x0f'
@@ -530,9 +593,18 @@ else:
    PRIVKEYBYTE = b'\xef'
 
    #
-   BLOCKEXPLORE_NAME     = 'blockexplorer.com' if USE_TESTNET else 'Fake regtest explorer'
-   BLOCKEXPLORE_URL_TX   = 'https://blockexplorer.com/testnet/tx/%s' if USE_TESTNET else 'https://noexplorer.none/%s'
-   BLOCKEXPLORE_URL_ADDR = 'https://blockexplorer.com/testnet/address/%s' if USE_TESTNET else 'https://noexplorer.none/addr/%s'
+   if USE_TESTNET:
+      BLOCKEXPLORE_NAME     = 'blockexplorer.com'
+      BLOCKEXPLORE_URL_TX   = 'https://blockexplorer.com/testnet/tx/%s'
+      BLOCKEXPLORE_URL_ADDR = 'https://blockexplorer.com/testnet/address/%s'
+   elif USE_REGTEST:
+      BLOCKEXPLORE_NAME     = 'Fake regtest explorer'
+      BLOCKEXPLORE_URL_TX   = 'https://noexplorer.none/%s'
+      BLOCKEXPLORE_URL_ADDR = 'https://noexplorer.none/addr/%s'
+   else:
+      BLOCKEXPLORE_NAME     = 'mempool.space'
+      BLOCKEXPLORE_URL_TX   = f'https://mempool.space/{SUBDIR}/tx/%s'
+      BLOCKEXPLORE_URL_ADDR = f'https://mempool.space/{SUBDIR}/address/%s'
 
 # These are the same regardless of network
 # They are the way data is stored in the database which is network agnostic
@@ -761,6 +833,24 @@ def LOGEXCEPT(msg, *a):
       traceback.print_stack()
       raise
 
+def makePrivateFile(path):
+   """
+   Creates the file if needed and leaves it readable by its owner only. Call
+   it before writing. Windows has no such modes: its files get their access
+   from the folder.
+   """
+   if OS_WINDOWS or (os.path.exists(path) and not os.path.isfile(path)):
+      return
+
+   fd = os.open(path, os.O_WRONLY | os.O_CREAT, 0o600)
+   try:
+      os.fchmod(fd, 0o600)
+   except OSError as e:
+      #not our file, or a file system without modes (USB drives)
+      print(f'Cannot restrict access to {path}: {e}')
+   finally:
+      os.close(fd)
+
 def chopLogFile(filename, size):
    if not os.path.exists(filename):
       print('Log file doesn\'t exist [yet]')
@@ -814,6 +904,7 @@ DateFormat = '%Y-%m-%d %H:%M:%S'
 logging.getLogger('').setLevel(logging.DEBUG)
 fileFormatter  = logging.Formatter('%(asctime)s (%(levelname)s) -- %(message)s', \
                                      datefmt=DateFormat)
+makePrivateFile(ARMORY_LOG_FILE)
 fileHandler = logging.FileHandler(ARMORY_LOG_FILE)
 fileHandler.setLevel(DEFAULT_FILE_LOGTHRESH)
 fileHandler.setFormatter(fileFormatter)
@@ -1309,7 +1400,7 @@ def formatWithPlurals(txt, replList=None, pluralList=None):
 
 ################################################################################
 def getAddrByte():
-   return '\x6f' if USE_TESTNET or USE_REGTEST else '\x00'
+   return '\x6f' if IS_TEST_NETWORK else '\x00'
 
 ################################################################################
 # Convert a 20-byte hash to a "pay-to-public-key-hash" script to be inserted
@@ -1319,7 +1410,7 @@ def hash160_to_p2pkhash_script(binStr20):
       raise InvalidHashError('Tried to convert non-20-byte str to p2pkh script')
 
    from armoryengine.Script import scriptPushData, getOpCode
-   outScript = ''.join([  getOpCode('OP_DUP'        ), \
+   outScript = b''.join([ getOpCode('OP_DUP'        ), \
                           getOpCode('OP_HASH160'    ), \
                           scriptPushData(binStr20),
                           getOpCode('OP_EQUALVERIFY'), \
@@ -1334,7 +1425,7 @@ def hash160_to_p2sh_script(binStr20):
       raise InvalidHashError('Tried to convert non-20-byte str to p2sh script')
 
    from armoryengine.Script import scriptPushData, getOpCode
-   outScript = ''.join([  getOpCode('OP_HASH160'),
+   outScript = b''.join([ getOpCode('OP_HASH160'),
                           scriptPushData(binStr20),
                           getOpCode('OP_EQUAL')])
    return outScript
@@ -2286,7 +2377,7 @@ def parseBitcoinURI(uriStr):
    data = {}
 
    # Split URI into parts. Let Python do the heavy lifting.
-   from urlparse import urlparse, parse_qs
+   from urllib.parse import urlparse, parse_qs
    uri = urlparse(uriStr)
    query = parse_qs(uri.query)
 
@@ -2298,7 +2389,13 @@ def parseBitcoinURI(uriStr):
 
    # Now start walking through the parts and get the info out of it.
    if uri.scheme == 'bitcoin':
-      data['address'] = uri.path
+      # a link can carry no address (only a lightning= invoice, for one)
+      if uri.path:
+         data['address'] = uri.path
+         # QR codes carry bech32 addresses in upper case (BIP173)
+         if uri.path.upper() == uri.path and \
+            uri.path.lower().startswith(('bc1', 'tb1')):
+            data['address'] = uri.path.lower()
 
       # Apply filters to known keys. Do NOT filter based on the "req-"
       # prefix from BIP21. Leave that to code using the dict.
@@ -2761,7 +2858,7 @@ def getBridgeArgList():
 
    This function only provides basic args:
    - datadir: Armory data directory
-   - Network mode (testnet/regtest if applicable)
+   - Network mode (testnet/testnet4/signet/regtest if applicable)
    """
    bridgeArgs = []
 
@@ -2769,10 +2866,8 @@ def getBridgeArgList():
    dataDir = ARMORY_HOME_DIR.replace('\\', '/')
 
    # Network mode
-   if USE_TESTNET:
-      bridgeArgs.append(["testnet", None])
-   if USE_REGTEST:
-      bridgeArgs.append(["regtest", None])
+   if IS_TEST_NETWORK:
+      bridgeArgs.append([NETWORK_NAME.lower(), None])
 
    # Always provide datadir
    bridgeArgs.append(["datadir", dataDir])

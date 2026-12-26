@@ -10,8 +10,14 @@
 #                                                                              #
 ################################################################################
 
+import glob
+import html
+import os
+
 from armoryengine.BDM import TheBDM, BDM_BLOCKCHAIN_READY
 from armoryengine.ArmoryUtils import LOGINFO, LOGERROR, coin2str
+from armoryengine.CppBridge import BridgeError, TheBridge
+from armoryengine.WalletUtils import loadWalletsForMainApp
 
 from qtpy import QtCore, QtGui, QtWidgets
 from qtdialogs.ArmoryDialog import ArmoryDialog
@@ -135,13 +141,14 @@ class DlgRemoveWallet(ArmoryDialog):
          'This will delete the private keys from your wallet, '
          'leaving you with a watching-only wallet, which can be '
          'used to generate addresses and monitor incoming '
-         'payments.  This option would be used if you created '
-         'the wallet on this computer <i>in order to transfer '
-         'it to a different computer or device and want to '
-         'remove the private data from this system for security.</i>'))
+         'payments.'))
 
       self.chkPrintBackup = QtWidgets.QCheckBox(self.tr(
          'Print a paper backup of this wallet before deleting'))
+      if wlt.hasAnyImported():
+         self.chkPrintBackup.setText(self.tr(
+            'Print a paper backup of this wallet before deleting '
+            '(without the imported keys)'))
 
       if wlt.watchingOnly:
          ttipDelete = createToolTipWidget(self.tr(
@@ -180,7 +187,7 @@ class DlgRemoveWallet(ArmoryDialog):
       startRow = 6 if not hasWarningRow else 5
       layout.addWidget(rdoFrm, startRow, 0, 1, 3)
 
-      if wlt.watchingOnly:
+      if wlt.watchingOnly or self.main.usermode == USERMODE.Standard:
          self.frm[-1].setVisible(False)
 
       printTtip = createToolTipWidget(self.tr(
@@ -242,29 +249,28 @@ class DlgRemoveWallet(ArmoryDialog):
             QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.Cancel)
 
       elif self.radioWatch.isChecked():
+         text = self.tr(
+            '<i>This will permanently delete the information you need '
+            'to spend funds from this wallet!</i>  You will only be able to '
+            'receive coins, but not spend them.  Only do this if you have '
+            'another copy of this wallet elsewhere, such as a paper backup '
+            'or on an offline computer with the full wallet.')
+         otherFiles = self.getOtherFiles(wlt)
+         if otherFiles:
+            paths = '<br>'.join(html.escape(path) for path in otherFiles)
+            text += self.tr('<br><br>These files may have the private keys as '
+               f'well, Armory will not delete them:<br><br>{paths}<br><br>'
+               'Keys imported in an older version may only be there, back them '
+               'up before you remove them.')
          reply = QtWidgets.QMessageBox.warning(self,
-            self.tr('Are you absolutely sure?!?'),
-            self.tr('<i>This will permanently delete the information you need '
-               'to spend funds from this wallet!</i>  You will only be able to '
-               'receive coins, but not spend them.  Only do this if you have '
-               'another copy of this wallet elsewhere, such as a paper backup '
-               'or on an offline computer with the full wallet.'),
+            self.tr('Are you absolutely sure?!?'), text,
             QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.Cancel)
 
       if reply == QtWidgets.QMessageBox.Yes:
          if self.radioWatch.isChecked():
             LOGINFO('***Converting to watching-only wallet')
-            newWltPath = wlt.getWalletPath('WatchOnly')
-            wlt.forkOnlineWallet(newWltPath, wlt.labelName, wlt.labelDescr)
-            self.main.removeWalletFromApplication(wlt.walletId)
-
-            newWlt = PyBtcWallet().readWalletFile(newWltPath)
-            self.main.addWalletToApplication(newWlt, True)
-            os.remove(thepath)
-            os.remove(thepathBackup)
-            self.main.statusBar().showMessage(self.tr(
-               f'Wallet {wlt.walletId} was replaced with a watching-only wallet.'),
-               10000)
+            if not self.makeWatchingOnly(wlt):
+               return
 
          elif self.radioDelete.isChecked():
             LOGINFO('***Completely deleting wallet')
@@ -280,3 +286,58 @@ class DlgRemoveWallet(ArmoryDialog):
          self.parent.accept()
       else:
          self.reject()
+
+   ########
+   def getOtherFiles(self, wlt):
+      #the 1.35 file of a migrated wallet stays, and there can be other full
+      #ones. The bridge lists names, some may be gone or from another folder.
+      wltDir = os.path.dirname(wlt.bridgeWalletObj.getData().path)
+      paths = [os.path.join(wltDir, entry.path)
+         for entry in TheBridge.wltManager.listWallets()
+         if entry.walletId == wlt.walletId and not entry.watchingOnly]
+
+      #what a crash left behind when a wallet file was being replaced
+      paths += glob.glob(os.path.join(glob.escape(wltDir), '_delete_me', '*'))
+      return [path for path in paths if os.path.exists(path)]
+
+   ########
+   def makeWatchingOnly(self, wlt):
+      #the bridge checked the copy once this returns, the full wallet stays as
+      #it is until then
+      try:
+         wlt.forkWatchingOnly()
+      except BridgeError as e:
+         LOGERROR(f"failed to make a watching-only copy: {e}")
+         QtWidgets.QMessageBox.critical(self, self.tr('Operation Failed'),
+            self.tr('Could not make a watching-only copy of this wallet, '
+               f'nothing was deleted:\n\n{e}'),
+            QtWidgets.QMessageBox.Ok)
+         return False
+
+      path = wlt.bridgeWalletObj.getData().path
+      deleted = wlt.delete()
+
+      #load what is left of this wallet, it's still the user's own
+      self.main.removeWalletFromApplication(wlt.walletId)
+      wallets = loadWalletsForMainApp().getAccountsForWallet(wlt.walletId)
+      for newWlt in wallets.values():
+         newWlt.setSetting('IsMine', True)
+         self.main.addWalletToApplication(newWlt)
+
+      if not deleted:
+         LOGERROR(f"failed to delete wallet file {path}")
+         QtWidgets.QMessageBox.critical(self, self.tr('Delete Failed'),
+            self.tr('The watching-only copy was created, but the wallet file '
+               'could not be deleted. It may still have your private keys:'
+               f'\n\n{path}'),
+            QtWidgets.QMessageBox.Ok)
+         return True
+
+      if any(newWlt.watchingOnly for newWlt in wallets.values()):
+         message = self.tr(
+            f'Wallet {wlt.walletId} was replaced with a watching-only wallet.')
+      else:
+         message = self.tr(f'The file of wallet {wlt.walletId} was deleted, '
+            'but another one with its private keys was loaded.')
+      self.main.statusBar().showMessage(message, 10000)
+      return True

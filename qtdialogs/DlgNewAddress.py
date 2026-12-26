@@ -26,6 +26,7 @@ from qtdialogs.qtdefines import STRETCH, \
 from qtdialogs.ArmoryDialog import ArmoryDialog
 from qtdialogs.QRCodeWidget import QRCodeWidget
 from qtdialogs.MsgBoxWithDNAA import MsgBoxWithDNAA
+from qtdialogs.DlgRequestPayment import DlgRequestPayment
 
 
 ################################################################################
@@ -219,7 +220,25 @@ class DlgNewAddressDisp(ArmoryDialog):
       self.lblIsCopied.setText(self.tr('<i>Copied!</i>'))
 
 ################################################################################
+def canGetNewAddress(wlt, parent):
+   """
+   The imports account has no address chain, tell the user if this is one.
+   """
+   if wlt.getAddressTypes():
+      return True
+
+   QtWidgets.QMessageBox.warning(parent, parent.tr('No New Address'),
+      parent.tr(
+         'This account only has imported keys, it cannot make new '
+         'addresses. Pick another account of this wallet instead.'),
+      QtWidgets.QMessageBox.Ok)
+   return False
+
+################################################################################
 def ShowRecvCoinsWarningIfNecessary(wlt, parent, main):
+   if not canGetNewAddress(wlt, parent):
+      return False
+
    numTimesOnline = TheSettings.getSettingOrSetDefault("SyncSuccessCount", 0)
    if numTimesOnline < 1 and not TheBDM.getState() == BDM_OFFLINE:
       result = QtWidgets.QMessageBox.warning(main, main.tr('Careful!'), main.tr(

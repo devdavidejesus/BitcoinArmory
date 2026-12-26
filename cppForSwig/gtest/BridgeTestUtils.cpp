@@ -7,6 +7,7 @@
 ////////////////////////////////////////////////////////////////////////////////
 
 #include "BridgeTestUtils.h"
+#include <Wallets/KDF.h>
 
 namespace BridgeTestUtils {
    int CapnWalletState_Legacy = 1;
@@ -122,15 +123,35 @@ namespace BridgeTestUtils {
    std::deque<MsgPtr> replyQueue;
    std::condition_variable commsCV;
 
-   MsgPtr waitOnReply()
+   //scan progress and node status can show up at any time
+   bool isStatusNotif(const MsgPtr& msg)
+   {
+      kj::ArrayPtr<const capnp::word> words(
+         reinterpret_cast<const capnp::word*>(msg->data.getPtr()),
+         msg->data.getSize() / sizeof(capnp::word));
+      capnp::FlatArrayMessageReader reader(words);
+      auto fromBridge = reader.getRoot<Codec::Bridge::FromBridge>();
+      if (fromBridge.which() != Codec::Bridge::FromBridge::NOTIFICATION) {
+         return false;
+      }
+      auto notif = fromBridge.getNotification();
+      return notif.which() == Codec::Bridge::Notification::SCAN_PROGRESS ||
+         notif.which() == Codec::Bridge::Notification::NODE_STATUS;
+   }
+
+   MsgPtr waitOnReply(bool skipStatus/*=true*/)
    {
       std::unique_lock<std::mutex> lock(commsMutex);
-      while (replyQueue.empty()) {
-         commsCV.wait(lock);
+      while (true) {
+         while (replyQueue.empty()) {
+            commsCV.wait(lock);
+         }
+         auto result = std::move(replyQueue.front());
+         replyQueue.pop_front();
+         if (!skipStatus || !isStatusNotif(result)) {
+            return result;
+         }
       }
-      auto result = std::move(replyQueue.front());
-      replyQueue.pop_front();
-      return result;
    }
 
    //nullptr if no reply comes within timeout
@@ -836,6 +857,164 @@ namespace BridgeTestUtils {
    }
 
    ////////
+   namespace {
+      SecureBinaryData getLegacyFileKey(
+         const BinaryData& wallet, const std::string& passphrase)
+      {
+         //the kdf params are at offset 334 in the file header
+         BinaryRefReader kdfReader(wallet.getSliceRef(334, 44));
+         auto kdfMem = kdfReader.get_uint64_t();
+         auto kdfIter = kdfReader.get_uint32_t();
+         SecureBinaryData kdfSalt{kdfReader.get_BinaryDataRef(32)};
+         return Wallets::Encryption::KdfRomix::deriveKey(
+            {(uint32_t)kdfMem, kdfIter, kdfSalt},
+            SecureBinaryData::fromString(passphrase));
+      }
+   }
+
+   std::map<BinaryData, SecureBinaryData> writeUnencryptedLegacyWallet(
+      const std::filesystem::path& path, bool watchingOnly/*=false*/)
+   {
+      //offsets in the file header and in the 237 bytes address entries
+      constexpr size_t wltFlags = 16;
+      constexpr size_t rootAddr = 846;
+      constexpr size_t entries = 2107;
+      constexpr size_t addrSize = 237;
+      constexpr size_t addrFlags = 28;
+      constexpr size_t chaincode = 36;
+      constexpr size_t chainDepth = 80;
+      constexpr size_t initVector = 88;
+      constexpr size_t privateKey = 108;
+      constexpr size_t publicKey = 144;
+
+      auto fileMap = FileUtils::FileMap("input_files/legacy.wallet", false);
+      BinaryData wallet(fileMap.ptr(), fileMap.size());
+
+      auto kdfKey = getLegacyFileKey(wallet, "testnet");
+
+      //zeroes, with the checksum of an empty string: how 0.96 packs no data
+      auto putData = [&wallet](size_t pos, size_t len,
+         const SecureBinaryData& data)
+      {
+         auto checksum = BtcUtils::getHash256(data);
+         memset(wallet.getPtr() + pos, 0, len);
+         if (!data.empty()) {
+            memcpy(wallet.getPtr() + pos, data.getPtr(), len);
+         }
+         memcpy(wallet.getPtr() + pos + len, checksum.getPtr(), 4);
+      };
+
+      auto rewriteAddress = [&](size_t pos)->SecureBinaryData
+      {
+         SecureBinaryData iv{wallet.getSliceRef(pos + initVector, 16)};
+         SecureBinaryData key{wallet.getSliceRef(pos + privateKey, 32)};
+         SecureBinaryData cc{wallet.getSliceRef(pos + chaincode, 32)};
+         auto privKey = Cryptography::Encryption::AES::decryptCFB(
+            key, kdfKey, iv);
+
+         //entry computed while the wallet was locked: it carries the private
+         //key of an ancestor, and how far down the chain it is from it
+         if (wallet.getPtr()[pos + addrFlags] & 0x08) {
+            auto depth = wallet.getPtr()[pos + chainDepth];
+            for (unsigned i=0; i<depth; i++) {
+               privKey = Cryptography::ECDSA::computeChainedPrivateKey(
+                  privKey, cc);
+            }
+            memset(wallet.getPtr() + pos + chainDepth, 0, 8);
+         }
+
+         auto pubKey = Cryptography::ECDSA::computePublicKey(privKey, false);
+         if (pubKey != wallet.getSliceRef(pos + publicKey, 65)) {
+            throw std::runtime_error("legacy wallet key mismatch");
+         }
+
+         wallet.getPtr()[pos + addrFlags] = watchingOnly ? 0x02 : 0x03;
+         putData(pos + initVector, 16, {});
+         putData(pos + privateKey, 32,
+            watchingOnly ? SecureBinaryData{} : privKey);
+         return privKey;
+      };
+
+      wallet.getPtr()[wltFlags] = watchingOnly ? 0x02 : 0x00;
+      rewriteAddress(rootAddr);
+
+      //this file only has address entries: type, hash, address
+      std::map<BinaryData, SecureBinaryData> result;
+      for (size_t pos = entries; pos < wallet.getSize();
+         pos += 21 + addrSize) {
+         if (wallet.getPtr()[pos] != 0) {
+            throw std::runtime_error("unexpected legacy wallet entry");
+         }
+         result.emplace(wallet.getSliceCopy(pos + 1, 20),
+            rewriteAddress(pos + 21));
+      }
+
+      std::ofstream file(path, std::ios::binary);
+      file.write(wallet.getCharPtr(), wallet.getSize());
+      return result;
+   }
+
+   BinaryData addLegacyImport(const std::filesystem::path& path,
+      const SecureBinaryData& privKey, const std::string& passphrase/*={}*/,
+      bool watchingOnly/*=false*/, int64_t chainIndex/*=-2*/)
+   {
+      auto pubKey = Cryptography::ECDSA::computePublicKey(privKey, false);
+      auto addrHash = BtcUtils::getHash160(pubKey);
+
+      SecureBinaryData fileKey, iv;
+      uint64_t flags = 0x02;
+      if (!watchingOnly) {
+         flags |= 0x01;
+         fileKey = privKey;
+         if (!passphrase.empty()) {
+            auto fileMap = FileUtils::FileMap(path, false);
+            BinaryData wallet(fileMap.ptr(), fileMap.size());
+
+            flags |= 0x04;
+            iv = Cryptography::PRNG::fortuna.generateRandom(16);
+            fileKey = Cryptography::Encryption::AES::encryptCFB(
+               privKey, getLegacyFileKey(wallet, passphrase), iv);
+         }
+      }
+
+      BinaryWriter bw;
+      auto putData = [&bw](size_t len, const BinaryData& data)
+      {
+         BinaryData padded;
+         padded.resize(len);
+         memset(padded.getPtr(), 0, len);
+         memcpy(padded.getPtr(), data.getPtr(), data.getSize());
+         bw.put_BinaryData(padded);
+         bw.put_BinaryData(BtcUtils::getHash256(data).getSliceCopy(0, 4));
+      };
+
+      BinaryData chaincode;
+      chaincode.resize(32);
+      memset(chaincode.getPtr(), 0xff, 32);
+
+      bw.put_uint8_t(Bridge::WLT_DATATYPE_KEYDATA);
+      bw.put_BinaryData(addrHash);
+      putData(20, addrHash);
+      bw.put_uint32_t(13500000);
+      bw.put_uint64_t(flags);
+      putData(32, chaincode);
+      bw.put_uint64_t((uint64_t)chainIndex);
+      bw.put_uint64_t(UINT64_MAX);
+      putData(16, iv);
+      putData(32, fileKey);
+      putData(65, pubKey);
+
+      //time and block ranges
+      bw.put_uint64_t(UINT32_MAX);
+      bw.put_uint64_t(0);
+      bw.put_uint32_t(UINT32_MAX);
+      bw.put_uint32_t(0);
+
+      std::ofstream file(path, std::ios::binary | std::ios::app);
+      file.write(bw.getDataRef().toCharPtr(), bw.getSize());
+      return addrHash;
+   }
+
    std::map<std::string, WalletData> loadWallets(
       std::shared_ptr<Bridge::CppBridge> bridge)
    {
@@ -1653,9 +1832,6 @@ namespace BridgeTestUtils {
                      break;
                   }
 
-                  case Codec::Bridge::Notification::SCAN_PROGRESS:
-                     continue;
-
                   default:
                      throw std::runtime_error(std::format(
                         "expected refresh notif, got {}", (int)notif.which()));
@@ -1972,10 +2148,6 @@ namespace BridgeTestUtils {
             {
                auto notif = fromBridge.getNotification();
                switch (notif.which()) {
-                  case Codec::Bridge::Notification::NODE_STATUS:
-                     //pushed whenever the node status changes, ignore
-                     break;
-
                   case Codec::Bridge::Notification::SETUP_DONE:
                      gotSetupDone = true;
                      break;
@@ -2079,33 +2251,27 @@ namespace BridgeTestUtils {
       pushRequest(bridge, rawReq);
 
       //expecting setup done notif
-      while (true) {
-         auto reply = waitOnReply();
-         kj::ArrayPtr<const capnp::word> words(
-            reinterpret_cast<const capnp::word*>(reply->data.getPtr()),
-            reply->data.getSize() / sizeof(capnp::word));
-         capnp::FlatArrayMessageReader reader(words);
+      auto reply = waitOnReply();
+      kj::ArrayPtr<const capnp::word> words(
+         reinterpret_cast<const capnp::word*>(reply->data.getPtr()),
+         reply->data.getSize() / sizeof(capnp::word));
+      capnp::FlatArrayMessageReader reader(words);
 
-         auto fromBridge = reader.getRoot<Codec::Bridge::FromBridge>();
-         if (fromBridge.which() != Codec::Bridge::FromBridge::NOTIFICATION) {
+      auto fromBridge = reader.getRoot<Codec::Bridge::FromBridge>();
+      if (fromBridge.which() != Codec::Bridge::FromBridge::NOTIFICATION) {
+         return false;
+      }
+
+      auto notif = fromBridge.getNotification();
+      switch (notif.which())
+      {
+         case Codec::Bridge::Notification::REGISTER_DONE:
+            return true;
+
+         default:
+            std::cout << "expected register_done notif, instead got: " <<
+               (int)notif.which() << std::endl;
             return false;
-         }
-
-         auto notif = fromBridge.getNotification();
-         switch (notif.which())
-         {
-            case Codec::Bridge::Notification::REGISTER_DONE:
-               return true;
-
-            case Codec::Bridge::Notification::NODE_STATUS:
-               //pushed whenever the node status changes, ignore
-               break;
-
-            default:
-               std::cout << "expected register_done notif, instead got: " <<
-                  (int)notif.which() << std::endl;
-               return false;
-         }
       }
    }
 
@@ -2156,10 +2322,6 @@ namespace BridgeTestUtils {
                break;
             }
 
-            case Codec::Bridge::Notification::SCAN_PROGRESS:
-            case Codec::Bridge::Notification::NODE_STATUS:
-               break;
-
             default:
                return false;
          }
@@ -2181,7 +2343,7 @@ namespace BridgeTestUtils {
       bool run = true;
       int newBlock = -1;
       while (run) {
-         auto reply = waitOnReply();
+         auto reply = waitOnReply(false);
          kj::ArrayPtr<const capnp::word> words(
             reinterpret_cast<const capnp::word*>(reply->data.getPtr()),
             reply->data.getSize() / sizeof(capnp::word));
@@ -2245,15 +2407,13 @@ namespace BridgeTestUtils {
       auto notif = fromBridge.getNotification();
       switch (notif.which()) {
          case Codec::Bridge::Notification::NEW_BLOCK:
-         {
             return notif.getNewBlock();
-         }
 
          default:
-            std::cout << "unexpected db notif: " << notif.which() << std::endl;
+            std::cout << "unexpected db notif: " << notif.which() <<
+               std::endl;
             return -3;
       }
-      return -1;
    }
 
    /////////////////////////////////////////////////////////////////////////////

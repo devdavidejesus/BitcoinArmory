@@ -13,6 +13,7 @@
 #include "./Notifications.h"
 
 #include <Utils/ArmoryConfig.h>
+#include <Utils/ArmoryErrors.h>
 #include <Utils/BtcUtils.h>
 #include <Utils/FileUtils.h>
 #include <Utils/Cryptography.h>
@@ -36,6 +37,7 @@
 
 #include <AsyncClient.h>
 #include <TxClasses.h>
+#include <BDV_Notification.h>
 
 #include "BridgeSocket.h"
 #include "DBSetup.h"
@@ -627,6 +629,15 @@ bool CppBridge::isOffline() const
    return !bdvPtr_->isValid();
 }
 
+std::shared_ptr<AsyncClient::BlockDataViewer> CppBridge::getValidBdvPtr() const
+{
+   auto bdvPtr = bdvPtr_;
+   if (dbOffline_ || bdvPtr == nullptr || !bdvPtr->isValid()) {
+      throw std::runtime_error("not connected to the db");
+   }
+   return bdvPtr;
+}
+
 const std::filesystem::path& CppBridge::getDataDir() const
 {
    return path_;
@@ -988,11 +999,12 @@ void CppBridge::forkWatchingOnly(const Wallets::WalletId& wltId,
       auto reply = fromBridge.initReply();
       reply.setReferenceId(refId);
 
-      auto wltCont = wltManager_->getContainer(wltId);
       try {
+         auto wltCont = wltManager_->getContainer(wltId);
          auto ctrlPassFunc = getSetPassFunc(this, promptId, false);
          auto woPath = wltCont->forkWatchingOnly(
             Passphrase::SetNew{ctrlPassFunc});
+         wltManager_->forgetFile(woPath);
 
          auto wltReply = reply.initWallet();
          wltReply.setForkWatchingOnly(woPath.string());
@@ -1915,6 +1927,67 @@ void CppBridge::registerWallet(const Wallets::WalletId& wltId,
 }
 
 ////////////////////////////////////////////////////////////////////////////////
+void CppBridge::signMessage(const Wallets::WalletId& wltId,
+   const BinaryData& scrAddr, const BinaryData& msg,
+   const PromptId& promptId, MessageId msgId)
+{
+   //runs in its own thread, as it may have to wait on the passphrase prompt
+   auto func = [this, wltId, scrAddr, msg, promptId, msgId]()
+   {
+      auto passPromptObj = std::make_shared<BridgePassphrasePrompt>(
+         promptId, [this](BinaryData payload, PromptReplyWrapper wrapper){
+            this->promptClient(std::move(payload), std::move(wrapper));
+         });
+
+      BinaryData sig;
+      std::string error;
+      try {
+         auto wltPtr = std::dynamic_pointer_cast<Wallets::AssetWallet_Single>(
+            wltManager_->getContainer(wltId)->getWalletPtr());
+         if (wltPtr == nullptr || wltPtr->getRoot() == nullptr ||
+            !wltPtr->getRoot()->hasPrivateKey()) {
+            throw std::runtime_error("wallet has no private keys");
+         }
+         auto feed = std::make_shared<
+            Signing::ResolverFeed_AssetWalletSingle>(wltPtr);
+
+         auto lock = wltPtr->lockDecryptedContainer(passPromptObj->getLambda());
+         sig = Signing::signMessage(msg, scrAddr, feed);
+      } catch (const std::exception& e) {
+         error = e.what();
+         LOGERR << "failed to sign message with error: " << error;
+      } catch (...) {
+         //some wallet exceptions don't derive from std::exception
+         error = "failed to get the private key";
+         LOGERR << "failed to sign message with error: " << error;
+      }
+      passPromptObj->cleanup();
+
+      capnp::MallocMessageBuilder message;
+      auto fromBridge = message.initRoot<FromBridge>();
+      auto reply = fromBridge.initReply();
+      reply.setReferenceId(msgId);
+
+      if (sig.empty()) {
+         reply.setSuccess(false);
+         reply.setError(error);
+      } else {
+         reply.setSuccess(true);
+         auto walletReply = reply.initWallet();
+         walletReply.setSignMessage(capnp::Data::Reader(
+            sig.getPtr(), sig.getSize()));
+      }
+      auto payload = serializeCapnp(message);
+      writeToClient(payload);
+   };
+
+   std::thread thr(func);
+   if (thr.joinable()) {
+      thr.detach();
+   }
+}
+
+////////////////////////////////////////////////////////////////////////////////
 void CppBridge::createBackupStringForWallet(const Wallets::WalletId& wltId,
    bool isPriv, const PromptId& promptId, MessageId msgId)
 {
@@ -2240,7 +2313,19 @@ void CppBridge::restoreWallet(
             );
 
             //wait on reply
-            return fut.get();
+            auto reply = fut.get();
+            const Wallets::WalletId wltId{std::string_view{prompt.walletId}};
+            if (prompt.promptType == Seeds::RestorePromptType::Id &&
+               reply.success && reply.merge &&
+               wltManager_->hasWallet(wltId) &&
+               doesWalletHaveImports(wltId)) {
+               //only the public data is merged, the imported private keys
+               //would be gone with the old file
+               throw std::runtime_error(
+                  "this wallet has imported keys, a merge can't carry them "
+                  "over. Export its key lists first, then overwrite it");
+            }
+            return reply;
          } else {
             promptClient(
                createCallbackMessage(prompt, 0),
@@ -2301,6 +2386,17 @@ void CppBridge::restoreWallet(
          auto newWltID = restoreResult.wltPtr->getID();
          auto newWltPath = restoreResult.wltPtr->getDbFilename();
 
+         if (isWO && wltManager_->hasWallet(newWltID)) {
+            //the private keys in the loaded wallet aren't in this backup
+            auto loadedWlt = std::dynamic_pointer_cast<
+               Wallets::AssetWallet_Single>(
+                  wltManager_->getContainer(newWltID)->getWalletPtr());
+            if (loadedWlt == nullptr || !loadedWlt->isWatchingOnly()) {
+               throw std::runtime_error("the full wallet is loaded, a "
+                  "watching-only backup can't replace it");
+            }
+         }
+
          //are we merging this wallet or overwriting an existing one?
          std::filesystem::path oldWltPath;
          if (restoreResult.merge && wltManager_->hasWallet(newWltID)) {
@@ -2340,16 +2436,42 @@ void CppBridge::restoreWallet(
             restoreResult.wltPtr.reset();
          }
 
+         //never write over another file, it could be the only copy
+         auto setAside = [](const std::filesystem::path& path)
+         {
+            auto oldPath = path;
+            do {
+               oldPath = FileUtils::appendTagToPath(oldPath, "_old");
+            } while (std::filesystem::exists(oldPath));
+            std::filesystem::rename(path, oldPath);
+            return oldPath;
+         };
+
          if (wltManager_->hasWallet(newWltID)) {
             //unload existing wallet & rename it
             oldWltPath = wltManager_->unloadWallet(newWltID);
             if (!oldWltPath.empty()) {
-               oldWltPath = FileUtils::appendTagToPath(oldWltPath, "_old");
+               //a wallet can be loaded from elsewhere, leave that file alone
+               auto fullPath = std::filesystem::absolute(oldWltPath);
+               std::error_code ec;
+               if (std::filesystem::equivalent(
+                  fullPath.parent_path(), wltManager_->getWalletsDir(), ec)) {
+                  oldWltPath = setAside(oldWltPath);
+               } else {
+                  oldWltPath.clear();
+               }
             }
          }
 
          //move new wallet file in datadir
          auto newPath = wltManager_->getWalletsDir() / newWltPath.filename();
+         if (std::filesystem::exists(newPath)) {
+            //the file of a wallet that isn't loaded: keep it, it can have
+            //data that isn't in the backup
+            auto keptPath = setAside(newPath);
+            LOGWARN << "[restoreFromBackup] existing file kept as: " <<
+               keptPath.string();
+         }
          std::filesystem::rename(newWltPath, newPath);
 
          //reload new wallet
@@ -2601,7 +2723,7 @@ BinaryData CppBridge::getNodeStatus(MessageId msgId)
          prom.set_exception(std::current_exception());
       }
    };
-   bdvPtr_->getNodeStatus(lbd);
+   getValidBdvPtr()->getNodeStatus(lbd);
 
    capnp::MallocMessageBuilder message;
    auto fromBridge = message.initRoot<FromBridge>();
@@ -3117,6 +3239,22 @@ BinaryData CppBridge::getHash160(
 }
 
 ////////////////////////////////////////////////////////////////////////////////
+BinaryData CppBridge::verifyMessage(const BinaryData& scrAddr,
+   const BinaryData& msg, const BinaryData& sig, MessageId msgId) const
+{
+   capnp::MallocMessageBuilder message;
+   auto fromBridge = message.initRoot<FromBridge>();
+   auto reply = fromBridge.initReply();
+   reply.setReferenceId(msgId);
+   reply.setSuccess(true);
+
+   auto utilsReply = reply.initUtils();
+   utilsReply.setVerifyMessage(
+      Signing::verifyMessageSignature(msg, scrAddr, sig));
+   return serializeCapnp(message);
+}
+
+////////////////////////////////////////////////////////////////////////////////
 BinaryData CppBridge::getTxOutScriptForScrAddr(
    const BinaryData& script, MessageId msgId) const
 {
@@ -3363,13 +3501,29 @@ std::shared_ptr<CppBridgeSignerStruct> CppBridge::signerInstance(
 ////////////////////////////////////////////////////////////////////////////////
 void CppBridge::broadcastTxs(const std::vector<BinaryData>& rawTxVec, bool isRPC)
 {
+   std::shared_ptr<AsyncClient::BlockDataViewer> bdvPtr;
+   try {
+      bdvPtr = getValidBdvPtr();
+   } catch (const std::runtime_error& e) {
+      //the client doesn't wait on a reply for a broadcast, tell it with the
+      //notification it gets for the other broadcast errors
+      for (const auto& rawTx : rawTxVec) {
+         BdvError error{ "",
+            std::string{"the transaction was not sent: "} + e.what(),
+            ::Tx(rawTx).getThisHash(), (int)ArmoryErrorCodes::ErrorUnknown };
+         auto packet = Notifications::Serialization::getErrorPacket(error);
+         writeToClient(packet);
+      }
+      return;
+   }
+
    //cached as unpooled until the db reports them
    addUnpooledTxs(rawTxVec);
    if (!isRPC) {
-      bdvPtr_->broadcastZC(rawTxVec);
+      bdvPtr->broadcastZC(rawTxVec);
    } else {
       for (const auto& rawTx : rawTxVec) {
-         bdvPtr_->broadcastThroughRPC(rawTx);
+         bdvPtr->broadcastThroughRPC(rawTx);
       }
    }
 }
@@ -3429,7 +3583,7 @@ void CppBridge::getFeeSchedule(const std::string& strat, MessageId msgId) const
       auto serialized = serializeCapnp(message);
       this->writeToClient(serialized);
    };
-   bdvPtr_->getFeeSchedule(strat, callback);
+   getValidBdvPtr()->getFeeSchedule(strat, callback);
 }
 
 ////////////////////////////////////////////////////////////////////////////////

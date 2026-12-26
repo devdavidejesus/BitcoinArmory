@@ -18,6 +18,7 @@
 
 #include <chrono>
 #include <filesystem>
+#include <fstream>
 #include <cstring>
 
 #ifndef _WIN32
@@ -150,6 +151,98 @@ TEST_F(HKDF256Test, RFC5869Vectors)
    EXPECT_EQ(okm1, results1);
    EXPECT_EQ(okm2, results2);
    EXPECT_EQ(okm3, results3);
+}
+
+////////////////////////////////////////////////////////////////////////////////
+struct HMACVector
+{
+   BinaryData key;
+   BinaryData msg;
+   std::string hmac256;
+   std::string hmac512;
+};
+
+//RFC 4231, all but the test case with truncated output
+static std::vector<HMACVector> getHMACVectors()
+{
+   auto repeat = [](uint8_t val, size_t len)
+   {
+      BinaryData result;
+      result.resize(len);
+      result.fill(val);
+      return result;
+   };
+   auto str = [](std::string_view sv) { return BinaryData::fromString(sv); };
+
+   return {
+      {repeat(0x0b, 20), str("Hi There"),
+         "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7",
+         "87aa7cdea5ef619d4ff0b4241a1d6cb02379f4e2ce4ec2787ad0b30545e17cde"
+         "daa833b7d6b8a702038b274eaea3f4e4be9d914eeb61f1702e696c203a126854"},
+      {str("Jefe"), str("what do ya want for nothing?"),
+         "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843",
+         "164b7a7bfcf819e2e395fbe73b56e0a387bd64222e831fd610270cd7ea250554"
+         "9758bf75c05a994a6d034f65f8f0e6fdcaeab1a34d4a6b4b636e070a38bce737"},
+      {repeat(0xaa, 20), repeat(0xdd, 50),
+         "773ea91e36800e46854db8ebd09181a72959098b3ef8c122d9635514ced565fe",
+         "fa73b0089d56a284efb0f0756c890be9b1b5dbdd8ee81a3655f83e33b2279d39"
+         "bf3e848279a722c806b485a47e67c807b946a337bee8942674278859e13292fb"},
+      {READHEX("0102030405060708090a0b0c0d0e0f10111213141516171819"),
+         repeat(0xcd, 50),
+         "82558a389a443c0ea4cc819899f2083a85f0faa3e578f8077a2e3ff46729665b",
+         "b0ba465637458c6990e5a8c5f61d4af7e576d97ff94b872de76f8050361ee3db"
+         "a91ca5c11aa25eb4d679275cc5788063a5f19741120c4f2de2adebeb10a298dd"},
+      {repeat(0xaa, 131),
+         str("Test Using Larger Than Block-Size Key - Hash Key First"),
+         "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54",
+         "80b24263c7c1a3ebb71493c1dd7be8b49b46d1f41b4aeec1121b013783f8f352"
+         "6b56d037e05f2598bd0fd2215d6a1e5295e64f73f63f0aec8b915a985d786598"},
+      {repeat(0xaa, 131),
+         str("This is a test using a larger than block-size key and a larger t"
+            "han block-size data. The key needs to be hashed before being used"
+            " by the HMAC algorithm."),
+         "9b09ffa71b942fcb27635fbcd5b0e944bfdc63644f0713938a7f51535c3a35e2",
+         "e37b6a775dc87dbaa4dfa9f96e5e3ffddebd71f8867289865df5a32d20cdc944"
+         "b6022cac3c4982b10d5eeb55c3e4de15134676fb6de0446065c97440fa8c6a58"}
+   };
+}
+
+////////////////////////////////////////////////////////////////////////////////
+TEST(HMACTest, RFC4231Vectors)
+{
+   for (const auto& vec : getHMACVectors()) {
+      EXPECT_EQ(BtcUtils::getHMAC256(vec.key, vec.msg).toHexStr(), vec.hmac256);
+      EXPECT_EQ(BtcUtils::getHMAC512(vec.key, vec.msg).toHexStr(), vec.hmac512);
+   }
+}
+
+////////////////////////////////////////////////////////////////////////////////
+TEST(HMACTest, SeveralThreads)
+{
+   const auto vectors = getHMACVectors();
+   std::atomic<unsigned> bad256{0}, bad512{0};
+   auto run = [&]()
+   {
+      for (unsigned i=0; i<20000; i++) {
+         const auto& vec = vectors[i % vectors.size()];
+         if (BtcUtils::getHMAC256(vec.key, vec.msg).toHexStr() != vec.hmac256) {
+            ++bad256;
+         }
+         if (BtcUtils::getHMAC512(vec.key, vec.msg).toHexStr() != vec.hmac512) {
+            ++bad512;
+         }
+      }
+   };
+
+   std::vector<std::thread> threads;
+   for (unsigned i=0; i<4; i++) {
+      threads.emplace_back(run);
+   }
+   for (auto& thr : threads) {
+      thr.join();
+   }
+   EXPECT_EQ(bad256, 0U);
+   EXPECT_EQ(bad512, 0U);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -1794,6 +1887,22 @@ TEST_F(BtcUtilsTest, TxOutScriptID_NonStd)
    EXPECT_EQ(BtcUtils::getTxOutRecipientAddr(script, scrType), a160);
    EXPECT_EQ(BtcUtils::getTxOutScrAddr(script), unique);
    EXPECT_EQ(BtcUtils::getTxOutScrAddr(script, scrType), unique);
+}
+
+////////////////////////////////////////////////////////////////////////////////
+TEST_F(BtcUtilsTest, ScrAddr_P2WSH)
+{
+   //script hash and address from BIP173
+   auto hash = READHEX(
+      "1863143c14c5166804bd19203356da136c985678cd4d27a1b8c6329604903262");
+   auto scrAddr = BtcUtils::getTxOutScrAddr(
+      BtcUtils::getP2WSHOutputScript(hash));
+   ASSERT_EQ(scrAddr.getSize(), 33U);
+
+   EXPECT_EQ(BtcUtils::getScriptTypeForScrAddr(scrAddr),
+      TxOutScriptType::P2WSH);
+   EXPECT_EQ(BtcUtils::getAddressStrFromScrAddr(scrAddr),
+      "bc1qrp33g0q5c5txsp9arysrx4k6zdkfs4nce4xj0gdcccefvpysxf3qccfmv3");
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -5406,6 +5515,25 @@ TEST_F(TypesTests, keys)
    EXPECT_EQ(Types::getBlockIDFromScrAddrKey(scrAddrKey3), blockId2);
 }
 
+////////////////////////////////////////////////////////////////////////////////
+TEST(FileUtilsTests, SyncToDisk)
+{
+   auto folder = std::filesystem::temp_directory_path() / std::format(
+      "sync_{}", Cryptography::PRNG::fortuna.generateRandom(6).toHexStr());
+   ASSERT_TRUE(std::filesystem::create_directory(folder));
+
+   auto path = folder / "file";
+   EXPECT_FALSE(FileUtils::syncToDisk(path));
+   {
+      std::ofstream file(path);
+      file << "content";
+   }
+   EXPECT_TRUE(FileUtils::syncToDisk(path));
+   EXPECT_TRUE(FileUtils::syncToDisk(folder));
+   EXPECT_EQ(FileUtils::getFileSize(path), 7U);
+   std::filesystem::remove_all(folder);
+}
+
 #ifndef _WIN32
 ////////////////////////////////////////////////////////////////////////////////
 TEST(FileUtilsTests, UserHomePath_NoHome)
@@ -5503,6 +5631,119 @@ TEST(ConfigTests, DefaultBlockPath_Regtest)
    const auto& blkPath = Armory::Config::Pathing::blkFilePath();
    EXPECT_EQ(blkPath.filename(), "blocks");
    EXPECT_EQ(blkPath.parent_path().filename(), "regtest");
+
+   Armory::Config::reset();
+   FileUtils::removeDirectory(datadir);
+}
+
+////////////////////////////////////////////////////////////////////////////////
+TEST(ConfigTests, NetworkWithConfigFile)
+{
+   //a config file that doesn't name a network can't change the one from the
+   //command line, one that does only sets it if the command line doesn't. The
+   //ports have to follow
+   using namespace Armory::Config;
+   std::filesystem::path datadir{"./fakehomedir_conf"};
+   auto getMode = [&datadir](const std::string& confLine,
+      std::vector<std::string> args)
+   {
+      FileUtils::removeDirectory(datadir);
+      std::filesystem::create_directory(datadir);
+      std::ofstream{datadir / "armorydb.conf"} << confLine << "\n";
+      args.emplace_back("--datadir=./fakehomedir_conf");
+      args.emplace_back("--offline");
+
+      Armory::Config::reset();
+      Armory::Config::parseArgs(args, ProcessType::DB);
+      return std::make_pair(
+         BitcoinSettings::getMode(), NetworkSettings::btcPort());
+   };
+   using Expected = std::pair<NETWORK_MODE, uint16_t>;
+
+   const Expected mainnet{ NETWORK_MODE_MAINNET, NODE_PORT_MAINNET };
+   const Expected testnet{ NETWORK_MODE_TESTNET, NODE_PORT_TESTNET };
+   const Expected testnet4{ NETWORK_MODE_TESTNET4, NODE_PORT_TESTNET4 };
+   const Expected signet{ NETWORK_MODE_SIGNET, NODE_PORT_SIGNET };
+   const Expected regtest{ NETWORK_MODE_REGTEST, NODE_PORT_REGTEST };
+
+   EXPECT_EQ(getMode("ram-usage=2", {}), mainnet);
+   EXPECT_EQ(getMode("ram-usage=2", {"--testnet"}), testnet);
+   EXPECT_EQ(getMode("ram-usage=2", {"--testnet4"}), testnet4);
+   EXPECT_EQ(getMode("ram-usage=2", {"--signet"}), signet);
+   EXPECT_EQ(getMode("ram-usage=2", {"--regtest"}), regtest);
+   EXPECT_EQ(getMode("signet=1", {}), signet);
+   EXPECT_EQ(getMode("signet=1", {"--testnet"}), testnet);
+   EXPECT_EQ(getMode("testnet=1", {"--signet"}), signet);
+
+   Armory::Config::reset();
+   FileUtils::removeDirectory(datadir);
+}
+
+////////////////////////////////////////////////////////////////////////////////
+TEST(ConfigTests, Testnet4AndSignet)
+{
+   //network parameters as set in Bitcoin Core's chainparams. The raw genesis
+   //blocks are there to check the hashes against the actual data
+   struct TestNetwork
+   {
+      std::string name;
+      std::string magic;
+      uint16_t p2pPort, rpcPort, dbPort;
+      std::string genesisBlock;
+   };
+
+   const std::vector<TestNetwork> networks{
+      { "testnet4", "1c163f28", 48333, 48332, 19003,
+         "0100000000000000000000000000000000000000000000000000000000000000"
+         "000000004e7b2b9128fe0291db0693af2ae418b767e657cd407e80cb1434221e"
+         "aea7a07a046f3566ffff001dbb0c781701010000000100000000000000000000"
+         "00000000000000000000000000000000000000000000ffffffff5504ffff001d"
+         "01044c4c30332f4d61792f323032342030303030303030303030303030303030"
+         "3030303031656264353863323434393730623361613964373833626230303130"
+         "31316662653865613865393865303065ffffffff0100f2052a01000000232100"
+         "0000000000000000000000000000000000000000000000000000000000000000"
+         "ac00000000" },
+      { "signet", "0a03cf40", 38333, 38332, 19004,
+         "0100000000000000000000000000000000000000000000000000000000000000"
+         "000000003ba3edfd7a7b12b27ac72c3e67768f617fc81bc3888a51323a9fb8aa"
+         "4b1e5e4a008f4d5fae77031e8ad2220301010000000100000000000000000000"
+         "00000000000000000000000000000000000000000000ffffffff4d04ffff001d"
+         "0104455468652054696d65732030332f4a616e2f32303039204368616e63656c"
+         "6c6f72206f6e206272696e6b206f66207365636f6e64206261696c6f75742066"
+         "6f722062616e6b73ffffffff0100f2052a01000000434104678afdb0fe554827"
+         "1967f1a67130b7105cd6a828e03909a67962e0ea1f61deb649f6bc3f4cef38c4"
+         "f35504e51ec112de5c384df7ba0b8d578a4c702b6bf11d5fac00000000" }
+   };
+
+   using namespace Armory::Config;
+   std::filesystem::path datadir{"./fakehomedir_testnets"};
+   for (const auto& network : networks) {
+      FileUtils::removeDirectory(datadir);
+      std::filesystem::create_directory(datadir);
+      Armory::Config::reset();
+      Armory::Config::parseArgs({
+         "--datadir=./fakehomedir_testnets", "--" + network.name, "--offline"},
+         ProcessType::DB);
+
+      EXPECT_EQ(BitcoinSettings::getNetworkFlag(), network.name);
+      EXPECT_EQ(BitcoinSettings::getNetworkSubdir(), network.name);
+      EXPECT_EQ(BitcoinSettings::getMagicBytes(), READHEX(network.magic));
+
+      //80 bytes header, tx count, coinbase tx
+      auto block = READHEX(network.genesisBlock);
+      EXPECT_EQ(BitcoinSettings::getGenesisBlockHash(),
+         BtcUtils::getHash256(block.getSliceRef(0, 80)));
+      EXPECT_EQ(BitcoinSettings::getGenesisTxHash(),
+         BtcUtils::getHash256(block.getSliceRef(81, block.getSize() - 81)));
+
+      EXPECT_EQ(NetworkSettings::btcPort(), network.p2pPort);
+      EXPECT_EQ(NetworkSettings::rpcPort(), network.rpcPort);
+      EXPECT_EQ(NetworkSettings::dbPort(), network.dbPort);
+
+      const auto& blkPath = Pathing::blkFilePath();
+      EXPECT_EQ(blkPath.filename(), "blocks");
+      EXPECT_EQ(blkPath.parent_path().filename(), network.name);
+   }
 
    Armory::Config::reset();
    FileUtils::removeDirectory(datadir);
@@ -5943,6 +6184,159 @@ TEST_F(ScrAddrFilterTests, BDMInitFailed)
       EXPECT_EQ(tracker1.calls.load(), 1U);
       EXPECT_EQ(tracker2.calls.load(), 1U);
    }
+}
+
+////
+TEST_F(ScrAddrFilterTests, RegisterAgainAfterHaltedScan)
+{
+   /*
+   The ids of a registration are committed before its scan. If that scan is
+   given up on and the addresses are registered again, they have to keep their
+   ids: with 2 ids for an address, the next start could load the first one,
+   whose history stops where that scan did.
+   */
+   class ScanningFilter : public ScrAddrFilter_ControlledBDM
+   {
+   private:
+      LMDBBlockDatabase* db_;
+      std::function<Hash32(void)> scan_;
+
+   public:
+      ScanningFilter(LMDBBlockDatabase* db, uint16_t sdbiId,
+         std::shared_ptr<Blockchain> bc, std::function<Hash32(void)> scan) :
+         ScrAddrFilter_ControlledBDM(db, sdbiId, bc), db_(db), scan_(scan)
+      {
+         state.store(BDMState::Ready);
+      }
+
+      ~ScanningFilter() override
+      {
+         shutdown();
+      }
+
+   protected:
+      Hash32 applyBlockRangeToDB(
+         uint32_t, const std::vector<std::string>&, bool) override
+      {
+         return scan_();
+      }
+
+      std::shared_ptr<ScrAddrFilter> getNew(unsigned id) override
+      {
+         return std::make_shared<ScanningFilter>(
+            db_, id, blockchain(), scan_);
+      }
+   };
+
+   auto blockchain = std::make_shared<Blockchain>(
+      Config::BitcoinSettings::getGenesisBlockHash());
+   {
+      //the genesis block, after its magic word and size
+      auto blkPath = homedir_ / "blk00000.dat";
+      TestUtils::setBlocks({ "0" }, blkPath);
+      std::ifstream blkFile(blkPath, std::ios::binary);
+      std::vector<char> rawBlk{std::istreambuf_iterator<char>(blkFile), {}};
+      ASSERT_GE(rawBlk.size(), 88U);
+      BinaryData rawHeader(
+         (const uint8_t*)rawBlk.data() + 8, HEADER_SIZE);
+      auto header = std::make_shared<BlockHeader>(rawHeader.getRef());
+      header->setRawData(std::move(rawHeader));
+      blockchain->stageNewHeaders({header});
+      blockchain->organize(true, false);
+   }
+
+   std::vector<Types::ScrAddr> addrs;
+   for (unsigned i = 0; i < 300; i++) {
+      addrs.emplace_back(Cryptography::PRNG::fortuna.generateRandom(21));
+   }
+   auto topHash = blockchain->getGenesisHeader()->getThisHash();
+
+   ScrAddrIdMap ids;
+   {
+      //the first scan is given up on, the second one gets to the top
+      std::atomic<unsigned> scans{0};
+      ScanningFilter saf{iface_, 0, blockchain, [&scans, &topHash]() {
+         return scans.fetch_add(1) == 0 ? Hash32{} : topHash;
+      }};
+      saf.start();
+      saf.updateScannedHash(topHash);
+
+      auto registerAddrs = [&saf, &addrs]() {
+         auto done = std::make_shared<std::promise<bool>>();
+         auto fut = done->get_future();
+         saf.pushAddressBatch(std::make_shared<RegistrationBatch>(
+            std::vector<std::string>{"wallet"}, addrs, false,
+            [done](bool success) { done->set_value(success); }));
+         return fut.wait_for(5s) == std::future_status::ready && fut.get();
+      };
+      EXPECT_FALSE(registerAddrs());
+      EXPECT_TRUE(saf.getScrAddrIds().empty());
+      EXPECT_TRUE(registerAddrs());
+      ids = saf.getScrAddrIds();
+      ASSERT_EQ(ids.size(), addrs.size());
+   }
+
+   //same ids after a restart, nothing to scan again
+   ScrAddrFilter_ControlledBDM saf{iface_, 0, nullptr};
+   saf.start();
+   EXPECT_TRUE(saf.getScrAddrIds() == ids);
+   EXPECT_EQ(saf.headerHashToScanFrom(), topHash);
+}
+
+////
+TEST_F(ScrAddrFilterTests, AddressWithSeveralIds)
+{
+   /*
+   A db from before the ids were kept can have several of them for an address,
+   with its history split between them: only one is kept, and all addresses
+   are scanned again, once.
+   */
+   auto addr = Cryptography::PRNG::fortuna.generateRandom(21);
+   auto otherAddr = Cryptography::PRNG::fortuna.generateRandom(21);
+   auto addIds = [this](
+      const std::vector<std::pair<Types::ScrAddrId, BinaryData>>& ids)
+   {
+      auto tx = iface_->beginTransaction(
+         DB_SELECT::SCRADDR, LMDB::Mode::ReadWrite);
+      for (const auto& [id, scrAddr] : ids) {
+         tx->insert(
+            LMDB::DataRef{sizeof(id), (const char*)&id},
+            LMDB::DataRef{scrAddr.getSize(), scrAddr.getPtr()});
+      }
+   };
+
+   Hash32 topHash;
+   topHash.data[0] = 1;
+   auto load = [this]()
+   {
+      ScrAddrFilter_ControlledBDM saf{iface_, 0, nullptr};
+      saf.start();
+      return std::make_pair(saf.getScrAddrIds(), saf.headerHashToScanFrom());
+   };
+   auto setScanned = [this, &topHash]()
+   {
+      ScrAddrFilter_ControlledBDM saf{iface_, 0, nullptr};
+      saf.updateScannedHash(topHash);
+   };
+
+   //one id per address, scanned to the top
+   addIds({ {2, addr}, {3, otherAddr} });
+   EXPECT_FALSE(load().second.valid());
+   setScanned();
+   EXPECT_EQ(load().second, topHash);
+
+   //more ids for the same addresses: the highest ones are kept, start over
+   addIds({ {4, otherAddr}, {256, addr}, {257, addr} });
+   const ScrAddrIdMap expected{ {addr, 257}, {otherAddr, 4} };
+   auto loaded = load();
+   EXPECT_TRUE(loaded.first == expected);
+   EXPECT_FALSE(loaded.second.valid());
+
+   //only once
+   setScanned();
+   loaded = load();
+   EXPECT_TRUE(loaded.first == expected);
+   EXPECT_EQ(loaded.second, topHash);
 }
 
 ////////////////////////////////////////////////////////////////////////////////

@@ -34,23 +34,24 @@ QAPP = QtWidgets.QApplication(sys.argv)
 initQAppColors(QAPP)
 
 from armorycolors import Colors, htmlColor
-from armoryengine.ArmoryUtils import HMAC256, \
+from armoryengine.ArmoryUtils import HMAC256, IS_TEST_NETWORK, NETWORK_NAME, \
    OS_LINUX, OS_MACOSX, OS_WINDOWS, AllowAsync, USE_TESTNET, USE_REGTEST, \
    CLI_OPTIONS, getVersionString, BTCARMORY_VERSION, \
    LOGINFO, LOGWARN, LOGDEBUG, LOGEXCEPT, LOGERROR, INTERNET_STATUS, \
    enum, RightNow, CLI_ARGS, ARMORY_HOME_DIR, DEFAULT, \
-   ARMORY_DB_DIR, coin2str, DEFAULT_DATE_FORMAT, \
+   ARMORY_DB_DIR, coin2str, DEFAULT_DATE_FORMAT, makePrivateFile, \
    unixTimeToFormatStr, binary_to_hex, BTC_HOME_DIR, secondsToHumanTime, \
    LEVELDB_BLKDATA, LEVELDB_HEADERS, LOGPPRINT, hex_to_binary, \
    getRandomHexits_NotSecure, coin2strNZS, bytesToHumanSize, hash256, \
    hex_switchEndian, BLOCKEXPLORE_NAME, getBridgeArgList, \
    getLastBytesOfFile, ARMORY_LOG_FILE, ARMCPP_LOG_FILE, ARMDB_LOG_FILE, \
-   BIGENDIAN, BLOCKEXPLORE_URL_TX
+   BIGENDIAN, BLOCKEXPLORE_URL_TX, parseBitcoinURI, ADDRBYTE, P2SHBYTE, \
+   SCRADDR_P2WPKH_BYTE, SCRADDR_P2WSH_BYTE, BLOCKCHAINS, MAGIC_BYTES
 from armoryengine.Settings import TheSettings
-from armoryengine.AddressUtils import base58_to_binary, Hash160ToScrAddr, \
-   hash160_to_addrStr, addrStr_to_hash160, scrAddr_to_script, LOGRAWDATA
+from armoryengine.AddressUtils import Hash160ToScrAddr, hash160_to_addrStr, \
+   addrStr_to_hash160, scrAddr_to_script, LOGRAWDATA
 
-from armoryengine.CppBridge import TheBridge
+from armoryengine.CppBridge import TheBridge, BridgeDirInUseError
 from armoryengine.UserAddressUtils import getScriptForUserStringImpl, \
    getDisplayStringForScriptImpl
 from armoryengine.BDM import TheBDM, \
@@ -58,7 +59,7 @@ from armoryengine.BDM import TheBDM, \
 
 from armoryengine.Transaction import getTxsByHash
 from armoryengine.WalletUtils import WalletTypes, WalletFilter, \
-   determineWalletType, loadWalletsForMainApp
+   determineWalletType, loadWalletsForMainApp, copyWalletFile
 
 from qtdialogs.qtdefines import GETFONT, NETWORKMODE, \
    QRichLabel_AutoToolTip, tightSizeNChar, USERMODE, initialColResize, \
@@ -79,12 +80,10 @@ from qtdialogs.DlgWalletSelect import DlgWalletSelect
 from qtdialogs.DlgNewAddress import \
    DlgNewAddressDisp, ShowRecvCoinsWarningIfNecessary
 from qtdialogs.DlgOfflineTx import DlgOfflineSelect, DlgSignBroadcastOfflineTx
-from qtdialogs.DlgUnlockWallet import DlgUnlockWallet
 from qtdialogs.DlgDispTxInfo import DlgDispTxInfo
 from qtdialogs.DlgSetComment import DlgSetComment
 from qtdialogs.DlgSettings import DlgSettings
 from qtdialogs.DlgExportTxHistory import DlgExportTxHistory
-from qtdialogs.DlgWltRecoverWallet import DlgWltRecoverWallet
 from qtdialogs.DlgHelpAbout import DlgHelpAbout
 from qtdialogs.MsgBoxCustom import MsgBoxCustom
 from qtdialogs.MsgBoxWithDNAA import MsgBoxWithDNAA
@@ -155,14 +154,9 @@ class ArmoryMainWindow(QtWidgets.QMainWindow):
 
       # SETUP THE WINDOWS DECORATIONS
       self.lblLogoIcon = QtWidgets.QLabel()
-      if USE_TESTNET:
-         self.setWindowTitle('Armory - Bitcoin Wallet Management [TESTNET] dlgMain')
-         self.iconfile = './img/armory_icon_green_32x32.png'
-         self.lblLogoIcon.setPixmap(QtGui.QPixmap('./img/armory_logo_green_h56.png'))
-         if Colors.isDarkBkgd:
-            self.lblLogoIcon.setPixmap(QtGui.QPixmap('./img/armory_logo_white_text_green_h56.png'))
-      elif USE_REGTEST:
-         self.setWindowTitle('Armory - Bitcoin Wallet Management [REGTEST] dlgMain')
+      if IS_TEST_NETWORK:
+         self.setWindowTitle(
+            f'Armory - Bitcoin Wallet Management [{NETWORK_NAME.upper()}] dlgMain')
          self.iconfile = './img/armory_icon_green_32x32.png'
          self.lblLogoIcon.setPixmap(QtGui.QPixmap('./img/armory_logo_green_h56.png'))
          if Colors.isDarkBkgd:
@@ -180,7 +174,7 @@ class ArmoryMainWindow(QtWidgets.QMainWindow):
       if ArmoryMac is None:
          self.setWindowIcon(QtGui.QIcon(self.iconfile))
       else:
-         if USE_TESTNET or USE_REGTEST:
+         if IS_TEST_NETWORK:
             self.iconfile = './img/armory_icon_green_fullres.png'
          ArmoryMac.MacDockIconHandler.instance().setMainWindow(self)
          ArmoryMac.MacDockIconHandler.instance().setIcon(QtGui.QIcon(self.iconfile))
@@ -222,10 +216,6 @@ class ArmoryMainWindow(QtWidgets.QMainWindow):
       self.bdmStatus = None
       self.numHeartBeat = 0
 
-      # Error and exit on both regtest and testnet
-      if USE_TESTNET and USE_REGTEST:
-         DlgRegAndTest(self, self).exec_()
-
       # Full list of notifications, and notify IDs that should trigger popups
       # when sending or receiving.
       self.changelog = []
@@ -263,6 +253,8 @@ class ArmoryMainWindow(QtWidgets.QMainWindow):
       #processQueuedCppNotifications
       self.queuedCppNotifications = []
       TheBDM.registerCppNotification(cppNotifySignal)
+      TheBridge.bridgeSocket.setBridgeGoneHandler(
+         lambda: TheSignalExecution.executeMethod(self.handleBridgeGone))
       self.progressCallbacks = {}
 
       # We want to determine whether the user just upgraded to a new version
@@ -288,6 +280,15 @@ class ArmoryMainWindow(QtWidgets.QMainWindow):
 
       DEFAULT_ADDR_TYPE = \
          TheSettings.getSettingOrSetDefault('Default_ReceiveType', 'P2PKH')
+
+      # Opening Send used to save the fee defaults of the time. Drop them once,
+      # any other value stays.
+      if not TheSettings.get('OldFeeDefaultsDropped'):
+         for name, oldDefault in (
+            ('Default_FeeByte', 200), ('Default_Fee', 20000)):
+            if str(TheSettings.get(name)) == str(oldDefault):
+               TheSettings.delete(name)
+         TheSettings.set('OldFeeDefaultsDropped', True)
 
 
       if not self.abortLoad:
@@ -773,7 +774,8 @@ class ArmoryMainWindow(QtWidgets.QMainWindow):
       # If a specific wallet is selected, just set that and you're done
       if currIdx > 4:
          self.wallets.updateVisibilityFilter(index=currIdx-7)
-      else:
+      elif currIdx < 4:
+         # the custom filter starts with the wallets that are visible already
          self.wallets.updateVisibilityFilter(mode=WalletFilter(currIdx))
 
       self.mainLedgerCurrentPage = 1
@@ -927,28 +929,15 @@ class ArmoryMainWindow(QtWidgets.QMainWindow):
 
    ####################################################
    def menuSelectImportKey(self):
-      QtWidgets.QMessageBox.information(self, self.tr('Select Wallet'), self.tr(
-         'You must import an address into a specific wallet.  If '
-         'you do not want to import the key into any available wallet, '
-         'it is recommended you make a new wallet for this purpose.'
-         '<br><br>'
-         'Double-click on the desired wallet from the main window, then '
-         'click on "Import/Sweep Private Keys" on the bottom-right '
-         'of the properties window.'
-         '<br><br>'
-         'Keys cannot be imported into watching-only wallets, only full '
-         'wallets.'), QtWidgets.QMessageBox.Ok)
+      QtWidgets.QMessageBox.information(self, self.tr('Not Available'),
+         self.tr('Importing private keys is not available yet in 0.97.'),
+         QtWidgets.QMessageBox.Ok)
 
    ####################################################
    def menuSelectSweepKey(self):
-      QtWidgets.QMessageBox.information(self, self.tr('Select Wallet'), self.tr(
-         'You must select a wallet into which funds will be swept. '
-         'Double-click on the desired wallet from the main window, then '
-         'click on "Import/Sweep Private Keys" on the bottom-right '
-         'of the properties window to sweep to that wallet.'
-         '<br><br>'
-         'Keys cannot be swept into watching-only wallets, only full '
-         'wallets.'), QtWidgets.QMessageBox.Ok)
+      QtWidgets.QMessageBox.information(self, self.tr('Not Available'),
+         self.tr('Sweeping private keys is not available yet in 0.97.'),
+         QtWidgets.QMessageBox.Ok)
 
    ####################################################
    def changeNumShow(self):
@@ -1022,7 +1011,7 @@ class ArmoryMainWindow(QtWidgets.QMainWindow):
       self.sysTray = QtWidgets.QSystemTrayIcon(self)
       self.sysTray.setIcon( QtGui.QIcon(self.iconfile) )
       self.sysTray.setVisible(True)
-      self.sysTray.setToolTip('Armory' + (' [Testnet]' if USE_TESTNET else '') + (' [Regtest]' if USE_REGTEST else ''))
+      self.sysTray.setToolTip('Armory' + (f' [{NETWORK_NAME}]' if IS_TEST_NETWORK else ''))
       self.sysTray.messageClicked.connect(self.bringArmoryToFront)
       self.sysTray.activated.connect(self.sysTrayActivated)
       menu = QtWidgets.QMenu(self)
@@ -1181,63 +1170,44 @@ class ArmoryMainWindow(QtWidgets.QMainWindow):
             self.execImportWallet()
 
    #############################################################################
-   def makeWalletCopy(self, parent, wlt, copyType='Same', suffix='', changePass=False):
+   def makeWalletCopy(self, parent, wlt):
       '''Create a digital backup of your wallet.'''
-      if changePass:
-         LOGERROR('Changing password is not implemented yet!')
-         raise NotImplementedError
+      try:
+         #wlt.useEncryption is from when the wallet was loaded
+         wltData = wlt.bridgeWalletObj.getData()
+         if not wltData.usesEncryption and not self.digitalBackupWarning():
+            return False
 
-      # Set the file name.
-      export_rootpubkey = False
-      if copyType.lower()=='pkcc':
-         fn = 'armory_%s.%s' % (wlt.uniqueIDB58, suffix)
-         export_rootpubkey = True
-      else:
-         fn = 'armory_%s_%s.wallet' % (wlt.uniqueIDB58, suffix)
-
-      if wlt.watchingOnly and copyType.lower() != 'pkcc':
-         fn = 'armory_%s_%s_WatchOnly.wallet' % (wlt.uniqueIDB58, suffix)
-
-      if export_rootpubkey is True:
-         savePath = str(self.getFileSave(defaultFilename=fn,
-                ffilter=['Root Pubkey Text Files (*.rootpubkey)']))
-      else:
-         savePath = str(self.getFileSave(defaultFilename=fn))
-
-      if not len(savePath) > 0:
+         savePath = self.getFileSave(self.tr('Save Digital Backup'),
+            ['Wallet files (*.lmdb)'], os.path.join(os.path.expanduser('~'),
+            f'armory_{wlt.walletId}_backup.lmdb'))
+         if not savePath:
+            return False
+         copyWalletFile(wlt.walletId, wltData.path, savePath)
+      except Exception as e:
+         LOGERROR(f'failed to make a digital backup: {e}')
+         QtWidgets.QMessageBox.critical(parent, self.tr('Backup Failed'),
+            self.tr(f'The backup was not saved:\n\n{e}'),
+            QtWidgets.QMessageBox.Ok)
          return False
 
-      # Create the file based on the type you want.
-      if copyType.lower()=='same':
-         wlt.writeFreshWalletFile(savePath)
-      elif copyType.lower()=='decrypt':
-         if wlt.useEncryption:
-            dlg = DlgUnlockWallet(wlt, parent, self, 'Unlock Private Keys')
-            if not dlg.exec_():
-               return False
-         # Wallet should now be unlocked
-         wlt.makeUnencryptedWalletCopy(savePath)
-      elif copyType.lower()=='encrypt':
-         newPassphrase=None
-         if not wlt.useEncryption:
-            dlgCrypt = DlgChangePassphrase(parent, self, not wlt.useEncryption)
-            if not dlgCrypt.exec_():
-               QtWidgets.QMessageBox.information(parent, self.tr('Aborted'), self.tr(
-                  'No passphrase was selected for the encrypted backup. '
-                  'No backup was created.'), QtWidgets.QMessageBox.Ok)
-            newPassphrase = SecureBinaryData(str(dlgCrypt.edtPasswd1.text()))
-
-         wlt.makeEncryptedWalletCopy(savePath, newPassphrase)
-      elif copyType.lower() == 'pkcc':
-         wlt.writePKCCFile(savePath)
-      else:
-         LOGERROR('Invalid "copyType" supplied to makeWalletCopy: %s', copyType)
-         return False
-
-      QtWidgets.QMessageBox.information(parent, self.tr('Backup Complete'), self.tr(
-         'Your wallet was successfully backed up to the following '
-         'location:<br><br>%s' % savePath), QtWidgets.QMessageBox.Ok)
+      passphrase = self.tr('You need the current passphrase of the wallet to '
+         'use it. ') if wltData.usesEncryption else ''
+      QtWidgets.QMessageBox.information(parent, self.tr('Backup Complete'),
+         self.tr('Your wallet was successfully backed up to the following '
+         f'location:\n\n{savePath}\n\n') + passphrase + self.tr(
+         'Make a new backup after you import keys or change the passphrase.'
+         '\n\n') + self.getRestoreText(os.path.basename(wltData.path)),
+         QtWidgets.QMessageBox.Ok)
       return True
+
+   #############################################################################
+   def getRestoreText(self, wltFile):
+      #with both files there, only one gets loaded
+      return self.tr('To restore this backup, quit Armory first. Then move '
+         f'{wltFile} out of this folder, if it is there, put the backup in '
+         'the folder, with a name that ends in .lmdb, and start Armory again:'
+         f'\n\n{ARMORY_HOME_DIR}')
 
    #############################################################################
    def createAction(self, txt, slot, isCheckable=False,
@@ -1438,35 +1408,42 @@ class ArmoryMainWindow(QtWidgets.QMainWindow):
 
       if 'address' not in uriDict:
          if click:
-            QtWidgets.QMessageBox.warning(self, self.tr('The "bitcoin:" link you just clicked '
+            QtWidgets.QMessageBox.warning(self, self.tr('No Address'),
+               self.tr('The "bitcoin:" link you just clicked '
                'does not even contain an address!  There is nothing that '
                'Armory can do with this link!'), QtWidgets.QMessageBox.Ok)
          else:
-            QtWidgets.QMessageBox.warning(self, self.tr('The "bitcoin:" link you just entered '
+            QtWidgets.QMessageBox.warning(self, self.tr('No Address'),
+               self.tr('The "bitcoin:" link you just entered '
                'does not even contain an address!  There is nothing that '
                'Armory can do with this link!'), QtWidgets.QMessageBox.Ok)
          LOGERROR('No address in "bitcoin:" link!  Nothing to do!')
          return {}
 
-      # Verify the URI is for the same network as this Armory instnance
-      theAddrByte = checkAddrType(base58_to_binary(uriDict['address']))
-      if theAddrByte!=-1 and not theAddrByte in [ADDRBYTE, P2SHBYTE]:
-         net = 'Unknown Network'
-         if theAddrByte in NETWORKS:
-            net = NETWORKS[theAddrByte]
+      # Verify the URI is for the same network as this Armory instance. The
+      # bridge parses base58 and bech32 addresses and only takes bech32 ones
+      # for this network; base58 ones carry their network in the prefix.
+      try:
+         scrAddr = TheBridge.scriptUtils.getScrAddrForAddrStr(
+            uriDict['address'])
+         onThisNetwork = scrAddr[0:1] in (ADDRBYTE, P2SHBYTE,
+            SCRADDR_P2WPKH_BYTE, SCRADDR_P2WSH_BYTE)
+      except Exception:
+         onThisNetwork = False
+
+      if not onThisNetwork:
+         netName = BLOCKCHAINS.get(MAGIC_BYTES, 'this network')
          if click:
-            QtWidgets.QMessageBox.warning(self, self.tr('Wrong Network!'),
+            QtWidgets.QMessageBox.warning(self, self.tr('Invalid Address'),
                self.tr('The address for the "bitcoin:" link you just clicked is '
-               'for the wrong network!  You are on the <b>%s</b> '
-               'and the address you supplied is for the '
-               '<b>%s</b>!' % (NETWORKS[ADDRBYTE], net)), QtWidgets.QMessageBox.Ok)
+               'not a valid address on the <b>%s</b>.' % netName),
+               QtWidgets.QMessageBox.Ok)
          else:
-            QtWidgets.QMessageBox.warning(self, self.tr('Wrong Network!'),
+            QtWidgets.QMessageBox.warning(self, self.tr('Invalid Address'),
                self.tr('The address for the "bitcoin:" link you just entered is '
-               'for the wrong network!  You are on the <b>%s</b> '
-               'and the address you supplied is for the '
-               '<b>%s</b>!' % (NETWORKS[ADDRBYTE], net)), QtWidgets.QMessageBox.Ok)
-         LOGERROR('URI link is for the wrong network!')
+               'not a valid address on the <b>%s</b>.' % netName),
+               QtWidgets.QMessageBox.Ok)
+         LOGERROR('URI link address is not valid on this network')
          return {}
 
       # If the URI contains "req-" strings we don't recognize, throw error
@@ -1768,8 +1745,8 @@ class ArmoryMainWindow(QtWidgets.QMainWindow):
          dispStr = 'Address: %s' % astr
          cid     = 'ADDR:%s' % astr
       else:
-         dispStr = 'Non-standard: P2SH=%s' % astr
-         cid     = 'NS:%s' % astr
+         dispStr = displayInfo['String']
+         cid     = 'NS:%s' % binary_to_hex(binScript)
 
       return dispStr, cid
 
@@ -1879,9 +1856,8 @@ class ArmoryMainWindow(QtWidgets.QMainWindow):
          self.lblUnconfFunds.setText(('<b><font color="%s">%s</font></b>' % \
             (uncolor, coin2str(unconfFunds))))
 
-         if resetMainLedger == False:
-            self.ledgerModel.reset()
-         else:
+         self.ledgerModel.reset(hard=resetMainLedger)
+         if resetMainLedger:
             self.ledgerView.scrollToTop()
       except AttributeError:
          raise
@@ -2061,10 +2037,8 @@ class ArmoryMainWindow(QtWidgets.QMainWindow):
       if not col==WLTVIEWCOLS.Visible:
          return
 
-      wltID = self.walletIDList[row]
-      currEye = self.walletVisibleList[row]
-      self.walletVisibleList[row] = not currEye
-      self.setWltSetting(wltID, 'LedgerShow', not currEye)
+      self.wallets.toggleVisibility(row)
+      self.walletModel.dataChanged.emit(index, index)
 
       if TheBDM.getState()==BDM_BLOCKCHAIN_READY:
          self.changeWltFilter()
@@ -2131,9 +2105,12 @@ class ArmoryMainWindow(QtWidgets.QMainWindow):
    #############################################################################
    def addWalletToApplication(self, newWallet, walletIsNew=False):
       LOGINFO('addWalletToApplication')
-      self.wallets.add(newWallet)
+      accounts = [newWallet] + newWallet.loadOtherAccounts()
+      for account in accounts:
+         self.wallets.add(account)
       self.walletListChanged()
-      newWallet.register(walletIsNew)
+      for account in accounts:
+         account.register(walletIsNew)
 
    #############################################################################
    def removeWalletFromApplication(self, wltID):
@@ -2144,7 +2121,11 @@ class ArmoryMainWindow(QtWidgets.QMainWindow):
 
    #############################################################################
    def RecoverWallet(self):
-      DlgWltRecoverWallet(self, self).promptWalletRecovery()
+      QtWidgets.QMessageBox.information(self, self.tr('Not Available'),
+         self.tr('The recovery tool for damaged wallets is not available yet '
+         'in 0.97. If a wallet can\'t be opened, restore it from a backup with '
+         '"Import or Restore Wallet" in the same menu.'),
+         QtWidgets.QMessageBox.Ok)
 
    #############################################################################
    def createSweepAddrTx(self, sweepFromAddrObjList, sweepToScript):
@@ -2344,29 +2325,33 @@ class ArmoryMainWindow(QtWidgets.QMainWindow):
          #DlgDispTxInfo(pytx, None, self, self).exec_()
          return
       else:
+         self.broadcastTransactions([pytx])
+
+   #############################################################################
+   def broadcastTransactions(self, pytxList):
+      #through the node's RPC when it is available, P2P otherwise
+      viaRPC = self.nodeStatus is not None and self.nodeStatus.rpc == 'online'
+
+      rawTxList = []
+      for pytx in pytxList:
          rawTxData = pytx.serialize()
          LOGRAWDATA(rawTxData, logging.INFO)
          LOGPPRINT(pytx, logging.INFO)
          newTxHash = binary_to_hex(pytx.getHash())
-         self.broadcasting[newTxHash] = pytx
-
-         #through the node's RPC when it is available, P2P otherwise
-         viaRPC = self.nodeStatus is not None and self.nodeStatus.rpc == 'online'
-         #try:
          LOGINFO('Sending Tx, %s, via %s', newTxHash, 'RPC' if viaRPC else 'P2P')
-         TheBridge.service.broadcastTx([rawTxData], viaRPC=viaRPC)
-         #except:
-         #   QtWidgets.QMessageBox.warning(self, self.tr('Broadcast failed'), self.tr(
-         #         'The broadcast process failed unexpectedly. Report this error to '
-         #         'the development team if this issue occurs repeatedly'), QtWidgets.QMessageBox.Ok)
+
+         #zcBroadcastError looks for the tx here
+         self.broadcasting[newTxHash] = pytx
+         rawTxList.append(rawTxData)
+      TheBridge.service.broadcastTx(rawTxList, viaRPC=viaRPC)
 
    #############################################################################
    def zcBroadcastError(self, txHash, errCode, errMsg):
       #ArmoryDB error codes for a broadcast (ArmoryErrors.h)
+      ALREADY_IN_CHAIN = -27
       ALREADY_IN_MEMPOOL = 30001
       TIMED_OUT = 30000
       reasons = {
-         -27: self.tr('already in the chain'),
          -26: self.tr('rejected by the node (failed verification)'),
          -25: self.tr('rejected by the node'),
          18: self.tr('conflicts with a transaction in the mempool'),
@@ -2385,6 +2370,15 @@ class ArmoryMainWindow(QtWidgets.QMainWindow):
          LOGINFO('Tx %s is already in the mempool' % txHashHex)
          return
 
+      if errCode == ALREADY_IN_CHAIN:
+         LOGINFO('Tx %s is already in the chain' % txHashHex)
+         QtWidgets.QMessageBox.information(self,
+            self.tr('Transaction Already Confirmed'),
+            self.tr('This transaction is already in the chain. There is '
+            'nothing left to do, do not send it again.'),
+            QtWidgets.QMessageBox.Ok)
+         return
+
       errorMsg = errMsg or reasons.get(errCode, self.tr('error code %d') % errCode)
       LOGERROR('Transaction was not accepted by the Satoshi client')
       LOGERROR('Raw transaction:')
@@ -2399,6 +2393,11 @@ class ArmoryMainWindow(QtWidgets.QMainWindow):
       blkexplURL_short = BLOCKEXPLORE_URL_TX % searchstr[:20]
 
       if errCode != TIMED_OUT:
+         feeHint = ''
+         if errCode in (-26, 66):
+            feeHint = self.tr('If the transaction did fail, it is likely '
+               'because the fee is too low. Try again with a higher fee. ')
+
          QtWidgets.QMessageBox.warning(self, self.tr('Transaction Not Accepted'), self.tr(
             'The transaction that you just executed failed with '
             'the following error message: <br><br> '
@@ -2415,12 +2414,11 @@ class ArmoryMainWindow(QtWidgets.QMainWindow):
             'If it <i>does</i> show up, then you do not need to do anything '
             'else -- it will show up in Armory as soon as it receives one '
             'confirmation. '
-            '<br><br>If the transaction did fail, it is likely because the fee '
-            'is too low. Try again with a higher fee. '
+            '<br><br>%s'
             'If the problem persists, go to "<i>File</i>" -> '
             '"<i>Export Log File</i>" and then attach it to a support '
             'ticket at <a href="%s">%s</a>' % (html.escape(errorMsg), BLOCKEXPLORE_NAME, blkexplURL, \
-            blkexplURL_short, supportURL, supportURL)), QtWidgets.QMessageBox.Ok)
+            blkexplURL_short, feeHint, supportURL, supportURL)), QtWidgets.QMessageBox.Ok)
       else:
          #only P2P broadcasts time out: Armory uses the node's RPC whenever it
          #is available
@@ -2464,11 +2462,35 @@ class ArmoryMainWindow(QtWidgets.QMainWindow):
 
    #############################################################################
    def execGetImportWltName(self):
-      filePath = self.getFileLoad('Import Wallet File')
+      filePath = self.getFileLoad('Import Wallet File',
+         ['Wallet files (*.wallet *.lmdb)'])
       if not os.path.exists(filePath):
          return
 
       try:
+         with open(filePath, 'rb') as f:
+            isLmdb = b'\xde\xc0\xef\xbe' in f.read(24)
+
+         #A wallet file from 0.97, they start with LMDB's magic. importWallet
+         #opens it for writing, keep it away from backups.
+         #TODO: import it: 'locked' (control header is locked, offer to unlock)
+         #and 'ready' (present its content to the user). One whose control
+         #header is encrypted comes back with neither set.
+         if isLmdb:
+            with open(filePath, 'rb') as f:
+               fileData = f.read()
+            wltFile = self.tr('the file of the same wallet')
+            for i in range(self.wallets.count()):
+               wlt = self.wallets.getByIndex(i)
+               if wlt.walletId.encode() in fileData:
+                  wltFile = os.path.basename(
+                     wlt.bridgeWalletObj.getData().path)
+            QtWidgets.QMessageBox.information(self, self.tr('Not Available'),
+               self.tr('Importing this wallet file is not available yet '
+                  'in 0.97.') + '\n\n' + self.getRestoreText(wltFile),
+               QtWidgets.QMessageBox.Ok)
+            return
+
          #try to import the wallet
          wltData = TheBridge.utils.importWallet(filePath)
 
@@ -2485,12 +2507,6 @@ class ArmoryMainWindow(QtWidgets.QMainWindow):
                      'Wallet migrated successfully. '
                      'Restart Armory to see it in '
                      'the wallet list.'))
-         elif wltData.which() == 'locked':
-            #wallet control header is locked, offer to unlock
-            pass
-         elif wltData.which() == 'ready':
-            #wallet is ready to be loaded, present its content to the user
-            pass
 
       except Exception as e:
          QtWidgets.QMessageBox.warning(self, self.tr('Import Error!'),
@@ -2628,9 +2644,9 @@ class ArmoryMainWindow(QtWidgets.QMainWindow):
             LOGEXCEPT('Failed to open webbrowser')
             QtWidgets.QMessageBox.critical(self, self.tr('Could not open browser'), self.tr(
                'Armory encountered an error opening your web browser.  To view '
-               'this transaction on blockchain.info, please copy and paste '
+               f'this transaction on {BLOCKEXPLORE_NAME}, please copy and paste '
                'the following URL into your browser: '
-               '<br><br>%s' % (BLOCKEXPLORE_URL_TX % txHash)), QtWidgets.QMessageBox.Ok)
+               f'<br><br>{BLOCKEXPLORE_URL_TX % txHash}'), QtWidgets.QMessageBox.Ok)
       elif action==actCopyTxID:
          clipb = QtWidgets.QApplication.clipboard()
          clipb.clear()
@@ -2638,7 +2654,7 @@ class ArmoryMainWindow(QtWidgets.QMainWindow):
       elif action==actComment:
          self.updateTxCommentFromView(self.ledgerView)
       elif action==actOpenWallet:
-         DlgWalletDetails(self.getSelectedWallet(), self.usermode, self, self).exec_()
+         DlgWalletDetails(self.wallets.get(wltID), self.usermode, self, self).exec_()
       elif flagged and action==actBump:
          txHash = hex_switchEndian(txHash)
          self.bumpFee(wltID, txHash)
@@ -2896,6 +2912,7 @@ class ArmoryMainWindow(QtWidgets.QMainWindow):
                                   defaultFilename=defaultFN)
 
       if len(str(saveFile)) > 0:
+         makePrivateFile(saveFile)
          fout = open(saveFile, 'wb')
          fout.write(getLastBytesOfFile(ARMORY_LOG_FILE, 256*1024))
          fout.write(getLastBytesOfFile(ARMCPP_LOG_FILE, 256*1024))
@@ -3343,7 +3360,6 @@ class ArmoryMainWindow(QtWidgets.QMainWindow):
          '<li>Create, import or recover wallets</li>'
          '<li>Generate new receiving addresses for your wallets</li>'
          '<li>Create backups of your wallets (printed or digital)</li>'
-         '<li>Import private keys to wallets</li>'
          '<li>Change wallet encryption settings</li>'
          '<li>Sign messages</li>'
          '<li><b>Sign transactions created from an online system</b></li>'
@@ -3362,7 +3378,6 @@ class ArmoryMainWindow(QtWidgets.QMainWindow):
          '<li>Create one-time backups of your wallets (in printed or digital form)</li>'
          '<li>Click on "bitcoin:" links in your web browser '
             '(not supported on all operating systems)</li>'
-         '<li>Import private keys to wallets</li>'
          '<li>Monitor payments to watching-only wallets and create '
             'unsigned transactions</li>'
          '<li>Sign messages</li>'
@@ -3577,8 +3592,7 @@ class ArmoryMainWindow(QtWidgets.QMainWindow):
             '<br><br> '
             'While you wait, you can manage your wallets.  Make new wallets, '
             'make digital or paper backups, create Bitcoin addresses to receive '
-            'payments, '
-            'sign messages, and/or import private keys.  You will always '
+            'payments, and/or sign messages.  You will always '
             'receive Bitcoin payments regardless of whether you are online, '
             'but you will have to verify that payment through another service '
             'until Armory is finished this initialization.')
@@ -4049,13 +4063,16 @@ class ArmoryMainWindow(QtWidgets.QMainWindow):
    #############################################################################
    def getDisplayStringForScript(self, binScript, maxChars=256,
       doBold=0, prefIDOverAddr=False, lblTrunc=12, lastTrunc=12):
-      if binScript not in self.scriptDispStrings:
+      #the same script is shown in different widths, with or without bold
+      key = (binScript, maxChars, doBold,
+         prefIDOverAddr, lblTrunc, lastTrunc)
+      if key not in self.scriptDispStrings:
          dispString = getDisplayStringForScriptImpl(
             binScript, self.wallets,
             self.allLockboxes, maxChars, doBold,
             prefIDOverAddr, lblTrunc, lastTrunc)
-         self.scriptDispStrings[binScript] = dispString
-      return self.scriptDispStrings[binScript]
+         self.scriptDispStrings[key] = dispString
+      return self.scriptDispStrings[key]
 
    #############################################################################
    def updateStatusBarText(self):
@@ -4231,23 +4248,8 @@ class ArmoryMainWindow(QtWidgets.QMainWindow):
          #something went wrong on the C++ side, create a message box to report
          #it to the user
          bdmError = notifProto.error
-         if 'rescan' in bdmError.lower() or 'rebuild' in bdmError.lower():
-            result = MsgBoxWithDNAA(self, self, MSGBOX.Critical,
-               self.tr('BDM error!'), bdmError,
-               self.tr("Rebuild and rescan on next start"), dnaaStartChk=False)
-            if result[1] == True:
-               touchFile( os.path.join(ARMORY_HOME_DIR, 'rebuild.flag') )
-
-         elif 'factory reset' in bdmError.lower():
-            result = MsgBoxWithDNAA(self, self, MSGBOX.Critical,
-               self.tr('BDM error!'), bdmError,
-               self.tr("Factory reset on next start"), dnaaStartChk=False)
-            if result[1] == True:
-               DlgFactoryReset(self, self).exec_()
-
-         else:
-            QtWidgets.QMessageBox.critical(self, self.tr('BlockDataManager Warning'),
-               bdmError, QtWidgets.QMessageBox.Ok)
+         QtWidgets.QMessageBox.critical(self, self.tr('BlockDataManager Warning'),
+            bdmError, QtWidgets.QMessageBox.Ok)
 
          #this is a critical error reporting channel, should kill the app right
          #after
@@ -4433,7 +4435,7 @@ class ArmoryMainWindow(QtWidgets.QMainWindow):
          if le.balance > 0:
             title = self.tr('Bitcoins Received!')
             dispLines.append(self.tr('Amount:  %s BTC' % totalStr))
-            dispLines.append(self.tr('From:    %s' % wltName))
+            dispLines.append(self.tr('To:      %s' % wltName))
          elif le.balance < 0:
             try:
                recipStr = ''
@@ -4550,6 +4552,11 @@ class ArmoryMainWindow(QtWidgets.QMainWindow):
             #handleBdvDropped closes once its cleanup is done
             return
 
+         if TheBridge.bridgeSocket.bridgeGone:
+            #nobody to clean up with
+            completeCloseForReal(None)
+            return
+
          automationDlg = DlgAutomations(self, self, False)
          self.closeCleanupPending = True
          TheBridge.dbSetup.cleanup(
@@ -4617,6 +4624,29 @@ class ArmoryMainWindow(QtWidgets.QMainWindow):
       self.loadBlockchainIfNecessary()
       self.setDashboardDetails()
       TheBridge.dbSetup.beginDbSession()
+
+   #############################################################################
+   def handleBridgeGone(self):
+      '''
+      The bridge process ended or its socket failed. It holds the wallets and
+      the db connection, there's nothing left to do without it but restart.
+      '''
+      if self.isShuttingDown or self.closeCleanupPending:
+         return
+
+      TheBDM.bdmState = BDM_OFFLINE
+      self.switchNetworkMode(NETWORKMODE.Disconnected)
+      self.setDashboardDetails()
+      QtWidgets.QMessageBox.critical(self,
+         self.tr('Armory Has to Restart'), self.tr(
+         'CppBridge, the part of Armory that handles your wallets, has '
+         'stopped. Whatever was in progress may not be done: check your '
+         'last transaction or change once Armory is back.'
+         '<br><br>'
+         'Please close Armory and start it again. If this keeps happening, '
+         'the end of this file says more:<br>{path}').format(
+            path=html.escape(ARMCPP_LOG_FILE)),
+         QtWidgets.QMessageBox.Ok)
 
    #############################################################################
    def handleBdvDropped(self):
@@ -4872,7 +4902,7 @@ class ArmoryMainWindow(QtWidgets.QMainWindow):
 if True:
    # 1) Show splash screen during actual loading (bridge startup)
    pixLogo = QtGui.QPixmap('./img/splashlogo.png')
-   if USE_TESTNET or USE_REGTEST:
+   if IS_TEST_NETWORK:
       pixLogo = QtGui.QPixmap('./img/splashlogo_testnet.png')
    SPLASH = ArmorySplashScreen(pixLogo)
    SPLASH.setMask(pixLogo.mask())
@@ -4903,7 +4933,31 @@ if True:
 
    # Build bridge args - basic startup only, DB connection via bridge API later
    bridgeArgs = getBridgeArgList()
-   TheBDM.startBridge(bridgeArgs, bridgeReadyHandler)
+   try:
+      TheBDM.startBridge(bridgeArgs, bridgeReadyHandler)
+   except Exception as e:
+      LOGEXCEPT(f'Could not start the bridge: {str(e)}')
+      SPLASH.close()
+      if isinstance(e, BridgeDirInUseError):
+         title = dlg.tr('Armory Is Already Running')
+         errMsg = dlg.tr('Armory is already running with this folder:'
+            '<br><br>%s<br><br>'
+            'Please use the Armory that is open, its window may be minimized '
+            'to the system tray. This one will now close.<br><br>'
+            'If there is no other Armory, the CppBridge process of the last '
+            'one is still running. Wait a moment and try again. If that '
+            'doesn\'t help, end that process or restart your computer.'
+            ) % html.escape(ARMORY_HOME_DIR)
+         if CLI_ARGS:
+            errMsg += dlg.tr(
+               '<br><br>The "bitcoin:" link was not opened.')
+      else:
+         title = dlg.tr('Armory Cannot Start')
+         errMsg = dlg.tr('Armory could not start its CppBridge process:'
+            '<br><br>%s<br><br>See bridgeLog.txt in %s for details.'
+            ) % (html.escape(str(e)), html.escape(ARMORY_HOME_DIR))
+      QtWidgets.QMessageBox.critical(None, title, errMsg)
+      os._exit(1)
 
    # Show setup manager (wallet list will populate when bridge ready)
    if dlg.exec_() != QtWidgets.QDialog.Accepted:

@@ -537,6 +537,12 @@ class TreeStructure_AddressDisplay():
       #create root node
       self.root = AddressTreeNode("root", True, None)
 
+      #the imports account doesn't list the types of its addresses
+      addrTypes = list(self.wallet.getAddressTypes())
+      for addrObj in self.wallet.addrMap.values():
+         if addrObj.addrType not in addrTypes:
+            addrTypes.append(addrObj.addrType)
+
       def createChildNode(name, filterStr):
          addrCount = self.wallet.getFilteredAddrCount(filterStr, None)
          name += " (" + str(addrCount) + ")"
@@ -545,7 +551,7 @@ class TreeStructure_AddressDisplay():
          def walletFilter(addrType):
             return self.wallet.returnFilteredAddrList(filterStr, addrType)
 
-         for addrType in self.wallet.getAddressTypes():
+         for addrType in addrTypes:
             nodeAddr = AddressTreeNode(addrType, True, walletFilter)
             nodeMain.appendEntry(nodeAddr)
 

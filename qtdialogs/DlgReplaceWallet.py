@@ -26,7 +26,8 @@ class DlgReplaceWallet(ArmoryDialog):
          'You can choose to:<br>'
          '- Cancel wallet restore operation<br>'
          '- Set new password and fix any errors<br>'
-         '- Overwrite old wallet (delete comments & labels)<br>'))
+         '- Overwrite old wallet '
+         '(delete comments, labels & imported keys)<br>'))
 
       self.WalletID = WalletID
       self.main = main
@@ -36,6 +37,16 @@ class DlgReplaceWallet(ArmoryDialog):
       self.btnAbort = QtWidgets.QPushButton(self.tr('Cancel'))
       self.btnReplace = QtWidgets.QPushButton(self.tr('Overwrite'))
       self.btnSaveMeta = QtWidgets.QPushButton(self.tr('Merge'))
+
+      # The bridge refuses that merge. Don't let it get this far, the wallet
+      # is gone from the main window by then.
+      wlts = self.main.wallets.getAccountsForWallet(WalletID)
+      if any(wlt.hasAnyImported() for wlt in wlts.values()):
+         lblDesc.setText(lblDesc.text() + self.tr(
+            '<br><b>This wallet has imported keys.</b> A merge cannot carry '
+            'them over.<br>Cancel and export its key lists before you '
+            'overwrite it.'))
+         self.btnSaveMeta.setEnabled(False)
 
       self.btnAbort.clicked.connect(self.reject)
       self.btnReplace.clicked.connect(self.replace)

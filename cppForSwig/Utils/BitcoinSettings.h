@@ -19,6 +19,15 @@
 #define TESTNET_GENESIS_HASH_HEX    "43497fd7f826957108f4a30fd9cec3aeba79972084e90ead01ea330900000000"
 #define TESTNET_GENESIS_TX_HASH_HEX "3ba3edfd7a7b12b27ac72c3e67768f617fc81bc3888a51323a9fb8aa4b1e5e4a"
 
+#define TESTNET4_MAGIC_BYTES "1c163f28"
+#define TESTNET4_GENESIS_HASH_HEX    "43f08bdab050e35b567c864b91f47f50ae725ae2de53bcfbbaf284da00000000"
+#define TESTNET4_GENESIS_TX_HASH_HEX "4e7b2b9128fe0291db0693af2ae418b767e657cd407e80cb1434221eaea7a07a"
+
+//the default signet, a custom one (-signetchallenge) has its own magic bytes
+#define SIGNET_MAGIC_BYTES "0a03cf40"
+#define SIGNET_GENESIS_HASH_HEX    "f61eee3b63a380a477a063af32b2bbc97c9ff9f01f2c4225e973988108000000"
+#define SIGNET_GENESIS_TX_HASH_HEX "3ba3edfd7a7b12b27ac72c3e67768f617fc81bc3888a51323a9fb8aa4b1e5e4a"
+
 #define REGTEST_MAGIC_BYTES "fabfb5da"
 #define REGTEST_GENESIS_HASH_HEX    "06226e46111a0b59caaf126043eb5bbf28c34f3a5e332a1fc7b2b73cf188910f"
 #define REGTEST_GENESIS_TX_HASH_HEX "3ba3edfd7a7b12b27ac72c3e67768f617fc81bc3888a51323a9fb8aa4b1e5e4a"
@@ -57,6 +66,8 @@ namespace Armory
          NETWORK_MODE_MAINNET,
          NETWORK_MODE_TESTNET,
          NETWORK_MODE_REGTEST,
+         NETWORK_MODE_TESTNET4,
+         NETWORK_MODE_SIGNET,
       } NETWORK_MODE;
 
       class BitcoinSettings
@@ -74,6 +85,9 @@ namespace Armory
          static const btc_chainparams_* chainParams_;
          static std::string bech32Prefix_;
          static uint32_t BIP32_CoinType_;
+
+         static std::string networkFlag_;
+         static std::string networkSubdir_;
 
       private:
          static void selectNetwork(NETWORK_MODE);
@@ -94,6 +108,12 @@ namespace Armory
          static bool isInitialized(void);
          static const btc_chainparams_* getChainParams(void);
          static uint32_t getCoinType(void);
+
+         //the network's command line flag, without the dashes, and its
+         //subfolder in the datadir. Both are the same in Armory and Bitcoin
+         //Core, and empty on mainnet
+         static const std::string& getNetworkFlag(void);
+         static const std::string& getNetworkSubdir(void);
       };
    } //namespace Config
 } //namespace ArmoryConfig

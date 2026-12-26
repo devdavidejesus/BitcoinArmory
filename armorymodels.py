@@ -96,7 +96,8 @@ class AllWalletsDispModel(QtCore.QAbstractTableModel):
                   dispStr = coin2str(bal, maxZeros=2)
                   return str(dispStr)
             else:
-               dispStr = 'Scanning: %d%%' % (mainWnd.walletSideScanProgress[wltID])
+               progress = mainWnd.walletSideScanProgress.get(wlt.dbId, 0)
+               dispStr = 'Scanning: %d%%' % progress
                return str(dispStr)
          elif col==COL.Account:
             acctName = getattr(wlt, 'accountName', '') or ''
@@ -1060,7 +1061,7 @@ class WalletAddrDispModel(QtCore.QAbstractTableModel):
          if col==COL.Address:
             return addrB58
          if col==COL.Comment:
-            return self.wlt.getComment(addrHash)
+            return addr.getComment()
          if col==COL.NumTx:
             if not TheBDM.getState()==BDM_BLOCKCHAIN_READY:
                return 'n/a'
@@ -1112,7 +1113,7 @@ class WalletAddrDispModel(QtCore.QAbstractTableModel):
       elif role==QtCore.Qt.ToolTipRole:
          if col==COL.ChainIdx:
             cmt = self.index(index.row(),COL.ChainIdx).data()
-            if cmt.strip().lower().startswith('imp'):
+            if str(cmt).lower().startswith('imp'):
                return self.tr('<u></u>This is an imported address. Imported '
                                'addresses are not protected by regular paper '
                                'backups.  You must use the "Backup Individual '
@@ -1204,8 +1205,9 @@ class TxInDispModel(QtCore.QAbstractTableModel):
          self.dispTable.append([])
          wltID = ''
          scrType = getTxInScriptType(txin)
-         if txinListFromBDM and len(txinListFromBDM[i][0])>0:
+         if txinListFromBDM and len(txinListFromBDM[i][3])>0:
             # We had a BDM to help us get info on each input -- use it
+            # (no parent tx hash means that the parent isn't known)
             scrAddr,val,blk,hsh,idx,script = txinListFromBDM[i]
             dispInfo = self.main.getDisplayStringForScript(script, 60)
             addrStr = dispInfo['String']
@@ -1417,7 +1419,12 @@ class SentToAddrBookModel(QtCore.QAbstractTableModel):
             # Only grab addresses that are not in any of your Armory wallets
             if not self.main.wallets.getWltForScrAddr(scrAddr):
                txHashList = abe.txHashes
-               self.addrBook.append( [scrAddr, txHashList] )
+               try:
+                  addrStr = scrAddr_to_addrStr(scrAddr)
+               except Exception:
+                  # no address for this script
+                  addrStr = ''
+               self.addrBook.append([scrAddr, txHashList, addrStr])
          except Exception as e:
             # This is not necessarily an error. It could be a lock box LOGERROR(str(e))
             pass
@@ -1432,12 +1439,7 @@ class SentToAddrBookModel(QtCore.QAbstractTableModel):
       COL = ADDRBOOKCOLS
       row,col  = index.row(), index.column()
       scrAddr  = self.addrBook[row][0]
-      if scrAddr[0] in [ADDRBYTE, P2SHBYTE]:
-         addrB58 = scrAddr_to_addrStr(scrAddr)
-         addr160 = scrAddr[1:]
-      else:
-         addrB58 = ''
-         addr160 = ''
+      addrStr  = self.addrBook[row][2]
       wlt      = self.main.wallets.getWltForScrAddr(scrAddr)
       txList   = self.addrBook[row][1]
       numSent  = len(txList)
@@ -1447,7 +1449,7 @@ class SentToAddrBookModel(QtCore.QAbstractTableModel):
       #ADDRBOOKCOLS = enum('Address', 'WltID', 'NumSent', 'Comment')
       if role==QtCore.Qt.DisplayRole:
          if col==COL.Address:
-            return addrB58
+            return addrStr
          if col==COL.NumSent:
             return numSent
          if col==COL.Comment:

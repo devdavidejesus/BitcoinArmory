@@ -469,14 +469,14 @@ std::shared_ptr<Wallets::AssetWallet_Single> Armory135Header::migrate(
    };
 
    //try to decrypt the private root
-   SecureBinaryData privKeyPass;
+   SecureBinaryData fileKey;
    SecureBinaryData decryptedRoot;
    {
       if (isEncrypted_ &&
          rootAddrObj.hasPrivKey() &&
          rootAddrObj.isEncrypted()) {
          //decrypt lbd
-         auto decryptPrivKey = [this, &privKeyPass](
+         auto decryptPrivKey = [this, &fileKey](
             const Passphrase::UnlockFunc& passLbd,
             const Armory135Address& rootAddrObj)->SecureBinaryData
          {
@@ -507,13 +507,28 @@ std::shared_ptr<Wallets::AssetWallet_Single> Armory135Header::migrate(
                   continue;
                }
 
-               privKeyPass = std::move(result.passphrase);
+               fileKey = std::move(derivedPass);
                return decryptedKey;
             }
          };
          decryptedRoot = std::move(decryptPrivKey(passLbd, rootAddrObj));
+      } else if (rootAddrObj.hasPrivKey()) {
+         //unencrypted wallet, the private root is in the file as is
+         if (rootAddrObj.isEncrypted()) {
+            throw std::runtime_error("encrypted root in unencrypted wallet");
+         }
+
+         auto computedPubKey = Cryptography::ECDSA::computePublicKey(
+            rootAddrObj.privKey(), false);
+         if (rootAddrObj.pubKey() != computedPubKey) {
+            throw std::runtime_error("private root mismatch");
+         }
+         decryptedRoot = rootAddrObj.privKey();
       }
    }
+
+   //check the imported keys while there is no new file yet
+   auto imports = getImports(fileKey, !decryptedRoot.empty());
 
    //create wallet
    std::unique_ptr<Seeds::ClearTextSeed> seed;
@@ -540,7 +555,22 @@ std::shared_ptr<Wallets::AssetWallet_Single> Armory135Header::migrate(
 
    auto wallet = Wallets::AssetWallet_Single::createFromSeed(
       std::move(seed), newParams);
+   try {
+      fillWallet(wallet);
+      addImports(wallet, imports, newParams.setPrivPassObj);
+   } catch (const std::exception&) {
+      //do not leave a partial wallet behind, it would also make another
+      //migration of this file fail
+      Wallets::AssetWallet::eraseFromDisk(wallet.get());
+      throw;
+   }
+   return wallet;
+}
 
+////////////////////////////////////////////////////////////////////////////////
+void Armory135Header::fillWallet(
+   std::shared_ptr<Wallets::AssetWallet_Single> wallet) const
+{
    //main account id, check it matches armory wallet id
    if (wallet->getID() != walletID_) {
       throw std::runtime_error("wallet id mismatch");
@@ -549,8 +579,6 @@ std::shared_ptr<Wallets::AssetWallet_Single> Armory135Header::migrate(
    //run through addresses, figure out script types
    auto accID = wallet->getMainAccountID();
    auto mainAccPtr = wallet->getAccountForID(accID);
-
-   //TODO: deal with imports
 
    std::map<Wallets::AssetId, AddressEntryType> typeMap;
    for (const auto& addrPair : addrMap_) {
@@ -603,7 +631,99 @@ std::shared_ptr<Wallets::AssetWallet_Single> Armory135Header::migrate(
          wallet->setComment(commentPair.first, commentPair.second);
       }
    }
-   return wallet;
+}
+
+////////////////////////////////////////////////////////////////////////////////
+std::vector<SecureBinaryData> Armory135Header::getImports(
+   const SecureBinaryData& fileKey, bool withPrivKeys) const
+{
+   /*
+   Returns the private keys of the imported addresses, or their public keys if
+   the wallet is migrated as watching only.
+   */
+   std::vector<SecureBinaryData> result;
+   for (const auto& addrPair : addrMap_) {
+      //-1 is the root. Imports are -2, a wallet repair can go lower than that
+      const auto& addrObj = addrPair.second;
+      if (addrObj.chainIndex() > -2) {
+         continue;
+      }
+
+      auto fail = [&addrPair](const std::string& reason)
+      {
+         BinaryWriter bw;
+         bw.put_uint8_t(Config::BitcoinSettings::getPubkeyHashPrefix());
+         bw.put_BinaryData(addrPair.first);
+         throw std::runtime_error(std::format("imported key {}: {}",
+            BtcUtils::scrAddrToBase58(bw.getData()), reason));
+      };
+
+      if (addrPair.first != BtcUtils::getHash160(addrObj.pubKey())) {
+         fail("public key mismatch");
+      }
+
+      if (!withPrivKeys) {
+         if (watchingOnly_ && addrObj.hasPrivKey()) {
+            //there is no room for it in a watching only wallet
+            fail("private key in a watching only wallet");
+         }
+         result.emplace_back(addrObj.pubKey());
+         continue;
+      }
+
+      if (!addrObj.hasPrivKey()) {
+         fail("no private key");
+      }
+
+      auto privKey = addrObj.privKey();
+      if (addrObj.isEncrypted()) {
+         if (fileKey.empty()) {
+            fail("encrypted key in unencrypted wallet");
+         }
+         privKey = Cryptography::Encryption::AES::decryptCFB(
+            addrObj.privKey(), fileKey, addrObj.iv());
+      }
+
+      SecureBinaryData pubKey;
+      try {
+         pubKey = Cryptography::ECDSA::computePublicKey(privKey, false);
+      } catch (const std::exception&) {
+         //not a valid private key
+      }
+      if (addrObj.pubKey() != pubKey) {
+         fail("private key mismatch");
+      }
+      result.emplace_back(std::move(privKey));
+   }
+   return result;
+}
+
+////////
+void Armory135Header::addImports(
+   std::shared_ptr<Wallets::AssetWallet_Single> wallet,
+   std::vector<SecureBinaryData>& imports,
+   const Passphrase::SetNew& privPassObj) const
+{
+   if (imports.empty()) {
+      return;
+   }
+
+   //v1.35 only knows uncompressed P2PKH
+   const auto addrType = AddressEntryType(
+      AddressEntryType::P2PKH | AddressEntryType::Uncompressed);
+
+   wallet->setupImportAccount();
+   if (wallet->isWatchingOnly()) {
+      for (auto& pubKey : imports) {
+         wallet->importPublicKey(pubKey, addrType);
+      }
+      return;
+   }
+
+   auto lock = wallet->lockDecryptedContainer(privPassObj.getUnlockFunc());
+   for (auto& privKey : imports) {
+      wallet->importPrivateKey(privKey, addrType);
+   }
 }
 
 ////////////////////////////////////////////////////////////////////////////////

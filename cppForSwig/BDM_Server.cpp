@@ -64,12 +64,6 @@ namespace {
       using std::runtime_error::runtime_error;
    };
 
-   class OutOfOrderPayload : public std::runtime_error
-   {
-   public:
-      using std::runtime_error::runtime_error;
-   };
-
    struct DecodedRequest
    {
       std::unique_ptr<capnp::MessageReader> reader;
@@ -234,26 +228,13 @@ namespace {
             std::set<Types::TxHash> possibleZcHashes;
             for (auto txHash : txHashList) {
                BinaryDataRef hashBdr(txHash.begin(), txHash.end());
-               try {
-                  auto txKey = db->getDBKeyForHash(hashBdr);
-                  if (!Types::isTxKeyValid(txKey)) {
-                     //no known mined tx for this hash, maybe it's a zc?
-                     possibleZcHashes.emplace(hashBdr);
-                     continue;
-                  }
-                  auto tx = bdv->bdm()->blockchainData()->getTx(txKey);
-                  results.emplace(txKey, std::move(tx));
-               } catch (const TxHintCollision& collision) {
-                  //multiple candidates for this hash, look for a match
-                  try {
-                     auto solution = blockData->resolveTxHintCollision(collision);
-                     //we have a hard match
-                     results.emplace(solution.txKey, std::move(solution.tx));
-                  } catch (const NoSolutionException&) {
-                     //no known mined tx for this hash, maybe it's a zc?
-                     possibleZcHashes.emplace(hashBdr);
-                  }
+               auto minedTx = blockData->getMinedTx(db, hashBdr);
+               if (!minedTx.has_value()) {
+                  //no mined tx for this hash, maybe it's a zc?
+                  possibleZcHashes.emplace(hashBdr);
+                  continue;
                }
+               results.emplace(minedTx->txKey, std::move(minedTx->tx));
             }
 
             //there is no snapshot until the first zc
@@ -732,14 +713,13 @@ namespace {
 // BDV_Payload
 BDV_Payload::BDV_Payload(BinaryData packet, BdvPtr bdv,
    Types::BdvId id, const BinaryDataRef& key) :
-   messageId_{readMessageId(packet)}, isFlag_{false},
-   packetData_(std::move(packet)),
+   messageId_{readMessageId(packet)}, packetData_(std::move(packet)),
    bdvPtr_(bdv), bdvID_(id), pubkey_(key)
 {}
 
 BDV_Payload::BDV_Payload(uint32_t msgId, BdvPtr bdv,
    Types::BdvId id, const BinaryDataRef& key) :
-   messageId_{msgId}, isFlag_{true}, bdvPtr_(bdv), bdvID_(id), pubkey_(key)
+   messageId_{msgId}, bdvPtr_(bdv), bdvID_(id), pubkey_(key)
 {}
 
 uint32_t BDV_Payload::getMessageID() const
@@ -750,11 +730,6 @@ uint32_t BDV_Payload::getMessageID() const
 uint64_t BDV_Payload::getBdvID() const
 {
    return bdvID_;
-}
-
-bool BDV_Payload::isFlag() const
-{
-   return isFlag_;
 }
 
 ////
@@ -1028,8 +1003,9 @@ void BdvClient::processNotification(
    std::shared_ptr<BDV_Notification> notifPtr)
 {
    auto action = notifPtr->actionType();
-   if (action < BDV_Progress) {
-      //skip all but progress notifications if BDV isn't ready
+   if (action < BDV_Progress && !notifPtr->fatal()) {
+      //skip all but progress notifications if BDV isn't ready. Fatal errors
+      //go through, the BDV won't be ready if the db failed to start
       auto sharedFut = isReadyFuture_;
       if (sharedFut.wait_for(0s) != std::future_status::ready) {
          return;
@@ -1316,14 +1292,11 @@ Network::WebSocketMessagePartial BdvClient::preparePayload(
    //ensure we process messages in order
    auto msgIter = messageMap_.begin();
    if (msgIter == messageMap_.end() || msgIter->first != msgId) {
-      if (payload->isFlag()) {
-         //a payload with only a msgId is a flag payload, meant toto wake up
-         //the process queue. The msgId SHOULD match the payload id of the
-         //first entry in the map, otherwise it's an infraction.
-         throw OutOfOrderPayload(std::format(
-            "expected payload {} to be ready, got {} instead",
-            msgId, msgIter == messageMap_.end() ? UINT32_MAX : msgIter->first));
-      }
+      //A payload with only a msgId is a flag, meant to wake up the process
+      //queue. It can be stale: another packet processed ahead of it queues a
+      //second flag for the same message, or puts an earlier message in the
+      //map. The parser thread looks for the next ready message after every
+      //payload, there's nothing to do for this one.
       return {};
    }
 
@@ -1675,7 +1648,11 @@ void Clients::bdmNotificationLoop()
 
       //is this a fatal error notif?
       if (aType == BDV_Error && fatal) {
-         std::thread shutdownThr([]{ WebSocketServer::shutdown(); });
+         std::thread shutdownThr([]{
+            //what isn't sent yet gets dropped, and nothing tells when it's out
+            std::this_thread::sleep_for(1s);
+            WebSocketServer::shutdown();
+         });
          shutdownThr.detach();
          return;
       }
@@ -1798,12 +1775,6 @@ void Clients::messageParserThread()
          LOGWARN << std::format(
             "dropping client {:x}, request does not decode: {}",
             payloadPtr->getBdvID(), e.what());
-         dropClient = true;
-      } catch (const OutOfOrderPayload& e) {
-         LOGWARN << std::format(
-            "payload ordering snafu ({}), client {:x} will be dropped",
-            e.what(), payloadPtr->getBdvID()
-         );
          dropClient = true;
       } catch (const std::exception& e) {
          //a malformed request should fail on its own, not end this thread
@@ -2092,40 +2063,7 @@ void Clients::p2pBroadcast(Types::BdvId bdvId, std::vector<BinaryDataRef>& rawZC
       Tx tx(rawZcRef);
       auto hash = tx.getThisHash();
 
-      bool isMined = false;
-      try {
-         //do we know this txhash?
-         auto candidateTxKey = db->getDBKeyForHash(hash);
-         if (Types::isTxKeyValid(candidateTxKey)) {
-            /*
-            We have a txkey for this hash, do a hard check against
-            the actual tx data
-            */
-            try {
-               //if the collision check doesn't throw, there is a known mined
-               //tx for this key
-               std::set<Types::TxKey> hints{candidateTxKey};
-               auto solution = bdm_->blockchainData()->resolveTxHintCollision(
-                  TxHintCollision{hash, hints});
-               isMined = true;
-            } catch (const NoSolutionException&) {
-               //we do not know of a TxKey which points to a tx carrying
-               //our desired hash: we can conclude this tx isn't mined
-            }
-         }
-      } catch (const TxHintCollision& collision){
-         //multiple candidates, look for a solution
-         try {
-            //same as before, no throw == mined tx
-            auto solution = bdm_->blockchainData()->resolveTxHintCollision(
-               collision);
-            isMined = true;
-         } catch (const NoSolutionException&) {
-            //no known solution, this tx is not mined
-         }
-      }
-
-      if (isMined) {
+      if (bdm_->blockchainData()->getMinedTx(db, hash).has_value()) {
          //this hash is mined, notify the bdv of the error
          auto notifPacket = std::make_shared<BDV_Notification_Packet>();
          notifPacket->bdvPtr = BDVs_.get(bdvId);

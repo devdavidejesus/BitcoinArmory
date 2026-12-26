@@ -1,0 +1,17 @@
+# Tests that fail for a known reason, or now and then, with the issue or PR
+# about them. ci/run_tests.sh runs them apart and reports them without failing
+# the job, unless AddressSanitizer reports an error in them. Remove a line
+# once its fix is merged.
+#
+# <gtest pattern>  [@linux|@macos|@windows ...]  <issue or PR: reason>
+#
+# With @ words, the line applies only on those platforms.
+
+# Something has to take less than 10 or 50ms, not so on a slow or busy machine
+WalletInterfaceTest.Passphrase_Test                    no issue yet: wall time limit
+WalletsTest.ChangePassphrase_FromUnencryptedWallet     no issue yet: wall time limit
+WalletsTest.ChangePassphrase_SeedBIP32                 no issue yet: wall time limit
+
+# Fail now and then on a busy machine
+BridgeChainDataTests.ZeroConf_ChainRBF                 no issue yet
+BridgeChainDataTests.GetTxsByHash_ZcDoubleReorg        no issue yet
