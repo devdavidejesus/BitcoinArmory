@@ -821,7 +821,7 @@ TEST_F(BridgeWalletTests, DeleteWallet)
       try {
          auto walletData = progressWalletCreation(
             bridge_, promptId,
-            "pass1", 500ms, 0, 100);
+            "pass1", 500ms, 8, 100);
          masterId = walletData.masterId;
          path = walletData.path;
       } catch (const std::exception& e) {
@@ -1662,7 +1662,7 @@ TEST_F(BridgeWalletTests, ChangeWalletPassphrase)
    {
       Wallets::IO::CreateWalletParams params{
          homedir,
-         {500ms, 0, SecureBinaryData::fromString(currentPass)},
+         {1ms, 8, SecureBinaryData::fromString(currentPass)},
          {1ms, 0, {}},
          nullptr, 4
       };
@@ -1691,14 +1691,11 @@ TEST_F(BridgeWalletTests, ChangeWalletPassphrase)
    auto wallets = loadWallets(bridge_);
    ASSERT_EQ(wallets.size(), 1);
    ASSERT_EQ(wallets.begin()->first, walletId);
+   EXPECT_GE(wallets.begin()->second.kdfMemReq, 8);
 
    /* 3. check current passphrase, grab backup */
-   auto now = std::chrono::system_clock::now();
    auto wltBackupLines = getWalletBackup(bridge_, walletId, currentPass,
       Codec::Bridge::WalletBackup::Type::ARMORY200_A);
-   auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
-      std::chrono::system_clock::now() - now);
-   EXPECT_GE(elapsed, 500ms);
    ASSERT_EQ(wltBackupLines.size(), 2);
    ASSERT_EQ(wltBackupLines[0].size(), 46);
    ASSERT_EQ(wltBackupLines[1].size(), 46);
@@ -1719,12 +1716,8 @@ TEST_F(BridgeWalletTests, ChangeWalletPassphrase)
 
    /* 6. check new passphrase unlocks wallet */
    try {
-      auto now = std::chrono::system_clock::now();
       auto newLines = getWalletBackup(bridge_, walletId, newPass,
          Codec::Bridge::WalletBackup::Type::ARMORY200_A);
-      auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
-         std::chrono::system_clock::now() - now);
-      EXPECT_GE(elapsed, 500ms);
       ASSERT_EQ(newLines.size(), 2);
       ASSERT_EQ(newLines[0], wltBackupLines[0]);
       ASSERT_EQ(newLines[1], wltBackupLines[1]);
