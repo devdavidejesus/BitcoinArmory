@@ -324,6 +324,48 @@ protected:
       return txHash;
    }
 
+   int waitOnBroadcastError(const BinaryData& txHash)
+   {
+      //returns the error code for this tx, 0 if there is none. Skips the
+      //notifications that come before it
+      while (auto msg = waitOnReplyFor(10s)) {
+         int code = readFromBridge(msg,
+            [&txHash](Codec::Bridge::FromBridge::Reader fromBridge)->int {
+               if (fromBridge.which() !=
+                     Codec::Bridge::FromBridge::NOTIFICATION ||
+                  fromBridge.getNotification().which() !=
+                     Codec::Bridge::Notification::BROADCAST_ERROR) {
+                  return 0;
+               }
+               auto error = fromBridge.getNotification().getBroadcastError();
+               auto hash = error.getTxHash();
+               return BinaryData(hash.begin(), hash.end()) == txHash ?
+                  error.getCode() : 0;
+            });
+         if (code != 0) {
+            return code;
+         }
+      }
+      return 0;
+   }
+
+   bool isOffered(const UTXO& coin)
+   {
+      //does the bridge list this mined coin for spending?
+      auto utxos = getUTXOs(bridge_, walletId_BCDE_, accountId_BCDE_, 0);
+      return std::any_of(utxos.begin(), utxos.end(),
+         [&coin](const UTXO& utxo) {
+            return utxo.getTxHash() == coin.getTxHash() &&
+               utxo.getTxOutIndex() == coin.getTxOutIndex();
+         });
+   }
+
+   uint64_t getSpendable()
+   {
+      return getWalletBalance(
+         bridge_, walletId_BCDE_, accountId_BCDE_).at(1);
+   }
+
    BinaryData spendFromBCDE(
       uint32_t height, uint32_t txIndex, uint32_t txOutIndex)
    {
@@ -738,6 +780,177 @@ TEST_F(BridgeChainDataTests, BroadcastError)
    asText = notif.which() == Codec::Bridge::Notification::ERROR &&
       std::string(notif.getError()) == "fatal error while scanning";
    EXPECT_TRUE(asText);
+}
+
+TEST_F(BridgeChainDataTests, BroadcastTimeout_LateInv)
+{
+   /*
+   The node takes a P2P broadcast but announces it after ArmoryDB gave up on
+   it. The coin isn't offered again meanwhile, and the tx shows up once the
+   node announces it.
+   */
+   loadWallets({walletId_BCDE_});
+   TestUtils::setBlocks({ "0", "1", "2", "3", "4", "5" }, blk0dat_);
+   ASSERT_NO_FATAL_FAILURE(goOnlineAt(5));
+
+   auto utxos = getUTXOs(bridge_, walletId_BCDE_, accountId_BCDE_, 0);
+   ASSERT_GE(utxos.size(), 2U);
+   auto coin = utxos[0];
+   auto spendable = getSpendable();
+   auto signedTx = signFromBCDE({coin}, 1 * COIN);
+   auto txHash = Tx(signedTx).getThisHash();
+
+   //ArmoryDB waits 5 seconds
+   nodePtr_->stallNextZc(8);
+   broadcastTx(bridge_, signedTx, false);
+   ASSERT_EQ(waitOnBroadcastError(txHash),
+      (int)ArmoryErrorCodes::ZcBatch_Timeout);
+
+   EXPECT_FALSE(isOffered(coin));
+   EXPECT_TRUE(isOffered(utxos[1]));
+   EXPECT_EQ(getSpendable(), spendable - coin.getAmount());
+
+   //the late announcement
+   auto msg = waitOnReplyFor(10s);
+   ASSERT_NE(msg, nullptr) << "the tx never showed up";
+   auto isZc = readFromBridge(msg,
+      [](Codec::Bridge::FromBridge::Reader fromBridge) {
+         return fromBridge.which() == Codec::Bridge::FromBridge::NOTIFICATION &&
+            fromBridge.getNotification().which() ==
+               Codec::Bridge::Notification::ZERO_CONFS;
+      });
+   EXPECT_TRUE(isZc);
+   EXPECT_TRUE(Types::isThisAZCKey(dbZcKey(txHash)));
+   EXPECT_EQ(getSpendable(), spendable - coin.getAmount());
+
+   //it mines as any other
+   DBTestUtils::mineNewBlock(theBDMt_, TestChain::addrA, 1);
+   EXPECT_EQ(waitOnNewBlock(), 6);
+   EXPECT_FALSE(isOffered(coin));
+   //the change is spendable
+   EXPECT_GT(getSpendable(), spendable - coin.getAmount());
+}
+
+TEST_F(BridgeChainDataTests, BroadcastRefused_CoinIsFree)
+{
+   /*
+   The node refuses a tx, over RPC: the coins it was to spend are offered
+   again.
+   */
+   loadWallets({walletId_BCDE_});
+   TestUtils::setBlocks({ "0", "1", "2", "3", "4", "5" }, blk0dat_);
+   ASSERT_NO_FATAL_FAILURE(goOnlineAt(5));
+
+   auto utxos = getUTXOs(bridge_, walletId_BCDE_, accountId_BCDE_, 0);
+   ASSERT_GE(utxos.size(), 2U);
+   auto spendable = getSpendable();
+   auto first = signFromBCDE({utxos[0]}, 1 * COIN);
+   auto conflict = signFromBCDE({utxos[0], utxos[1]}, 1 * COIN);
+
+   broadcastZc(first, true);
+   broadcastTx(bridge_, conflict, true);
+   ASSERT_EQ(waitOnBroadcastError(Tx(conflict).getThisHash()),
+      (int)ArmoryErrorCodes::ZcBroadcast_VerifyRejected);
+   EXPECT_TRUE(isOffered(utxos[1]));
+   EXPECT_EQ(getSpendable(), spendable - utxos[0].getAmount());
+}
+
+TEST_F(BridgeChainDataTests, BroadcastTimeout_ConflictMined)
+{
+   /*
+   A tx times out, another one that spends one of its coins is mined: the
+   first one is dead, its other coin is offered again.
+   */
+   loadWallets({walletId_BCDE_});
+   TestUtils::setBlocks({ "0", "1", "2", "3", "4", "5" }, blk0dat_);
+   ASSERT_NO_FATAL_FAILURE(goOnlineAt(5));
+
+   auto utxos = getUTXOs(bridge_, walletId_BCDE_, accountId_BCDE_, 0);
+   ASSERT_GE(utxos.size(), 2U);
+   auto dead = signFromBCDE({utxos[0], utxos[1]}, 1 * COIN);
+   auto conflict = signFromBCDE({utxos[0]}, 1 * COIN);
+
+   nodePtr_->skipZc(1);
+   broadcastTx(bridge_, dead, false);
+   ASSERT_EQ(waitOnBroadcastError(Tx(dead).getThisHash()),
+      (int)ArmoryErrorCodes::ZcBatch_Timeout);
+   broadcastZc(conflict, true);
+   EXPECT_FALSE(isOffered(utxos[1]));
+
+   DBTestUtils::mineNewBlock(theBDMt_, TestChain::addrA, 1);
+   ASSERT_EQ(waitOnNewBlock(), 6);
+   EXPECT_FALSE(isOffered(utxos[0]));
+   EXPECT_TRUE(isOffered(utxos[1]));
+}
+
+TEST_F(BridgeChainDataTests, BroadcastNodeOffline_CoinIsFree)
+{
+   /*
+   The node is offline, the tx isn't sent: the client gets another error than
+   the timeout's and the coin is offered again. A tx that was sent before the
+   node went offline still times out, the node may have it.
+   */
+   loadWallets({walletId_BCDE_});
+   TestUtils::setBlocks({ "0", "1", "2", "3", "4", "5" }, blk0dat_);
+   ASSERT_NO_FATAL_FAILURE(goOnlineAt(5));
+
+   auto utxos = getUTXOs(bridge_, walletId_BCDE_, accountId_BCDE_, 0);
+   ASSERT_GE(utxos.size(), 2U);
+   auto spendable = getSpendable();
+   auto unsent = signFromBCDE({utxos[0]}, 1 * COIN);
+   auto sent = signFromBCDE({utxos[1]}, 1 * COIN);
+
+   nodePtr_->goOffline();
+   broadcastTx(bridge_, unsent, false);
+   ASSERT_EQ(waitOnBroadcastError(Tx(unsent).getThisHash()),
+      (int)ArmoryErrorCodes::ZcBroadcast_NodeOffline);
+   EXPECT_TRUE(isOffered(utxos[0]));
+   EXPECT_EQ(getSpendable(), spendable);
+
+   nodePtr_->connectToNode(false);
+   nodePtr_->skipZc(1);
+   broadcastTx(bridge_, sent, false);
+   ASSERT_EQ(waitOnBroadcastError(Tx(sent).getThisHash()),
+      (int)ArmoryErrorCodes::ZcBatch_Timeout);
+   nodePtr_->goOffline();
+   broadcastTx(bridge_, sent, false);
+   EXPECT_EQ(waitOnBroadcastError(Tx(sent).getThisHash()),
+      (int)ArmoryErrorCodes::ZcBatch_Timeout);
+   EXPECT_FALSE(isOffered(utxos[1]));
+   nodePtr_->connectToNode(false);
+}
+
+TEST_F(BridgeChainDataTests, BroadcastNodeOffline_SentBefore)
+{
+   /*
+   ArmoryDB restarts and forgets the txs it sent, the node has them. Sending
+   them again with the node offline doesn't free their coins, nor does it tell
+   the client that they weren't sent. One was announced, the other timed out.
+   */
+   loadWallets({walletId_BCDE_});
+   TestUtils::setBlocks({ "0", "1", "2", "3", "4", "5" }, blk0dat_);
+   ASSERT_NO_FATAL_FAILURE(goOnlineAt(5));
+
+   auto utxos = getUTXOs(bridge_, walletId_BCDE_, accountId_BCDE_, 0);
+   ASSERT_GE(utxos.size(), 2U);
+   std::vector<BinaryData> txs{
+      signFromBCDE({utxos[0]}, 1 * COIN), signFromBCDE({utxos[1]}, 1 * COIN)};
+
+   broadcastZc(txs[0], true);
+   nodePtr_->skipZc(1);
+   broadcastTx(bridge_, txs[1], false);
+   ASSERT_EQ(waitOnBroadcastError(Tx(txs[1]).getThisHash()),
+      (int)ArmoryErrorCodes::ZcBatch_Timeout);
+
+   ASSERT_NO_FATAL_FAILURE(restartDb(true));
+   nodePtr_->goOffline();
+   for (unsigned i = 0; i < 2; i++) {
+      broadcastTx(bridge_, txs[i], false);
+      EXPECT_EQ(waitOnBroadcastError(Tx(txs[i]).getThisHash()),
+         (int)ArmoryErrorCodes::ZcBatch_Timeout) << i;
+      EXPECT_FALSE(isOffered(utxos[i])) << i;
+   }
+   nodePtr_->connectToNode(false);
 }
 
 TEST_F(BridgeChainDataTests, GetTxsByHash_DbFallback)

@@ -32,6 +32,9 @@ enum class ArmoryErrorCodes : int
    //client already has a pending broadcast request for this zc
    ZcBroadcast_Pending             = 30002,
 
+   //the node is offline, the zc wasn't sent
+   ZcBroadcast_NodeOffline         = 30003,
+
    //rpc error codes
    RPCFailure_Unknown  = 40000,
    RPCFailure_JSON     = 40001, //bitcoin node return is not JSON

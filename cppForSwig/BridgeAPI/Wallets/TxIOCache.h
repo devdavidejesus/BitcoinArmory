@@ -107,6 +107,15 @@ namespace Armory
          std::map<Types::TxIOKey, TxIOPair> zcTxios_;
          std::shared_ptr<Ledgers::DBCache> dbCache_;
          uint32_t lastKnownBlock_ = UINT32_MAX;
+
+         //<tx hash, outpoints it spends> of the txs this bridge broadcast: not
+         //to be offered again until the db has the tx, the node refuses it or
+         //one of these coins is spent on chain
+         using Outpoint = std::pair<Types::TxHash, uint32_t>;
+         std::map<Types::TxHash, std::set<Outpoint>> sentCoins_;
+
+         //how many times each tx was sent, but for the refused ones
+         std::map<Types::TxHash, unsigned> sendCounts_;
          unsigned zcPurges_ = 0;
 
       private:
@@ -141,6 +150,11 @@ namespace Armory
             const AddressFilter&) const;
          std::map<Types::TxIOKey, TxIOPair> getZcTxios(const AddressFilter&) const;
          void addUnpooledTxs(const std::vector<BinaryData>&);
+         void holdCoins(const BinaryData&);
+         void releaseCoins(const Types::TxHash&);
+         bool refuseTx(const Types::TxHash&, bool unsent);
+         bool isHeld(const Outpoint&) const;
+         uint64_t getHeldValue(const AddressFilter&) const;
          void fetchTxs(std::shared_ptr<AsyncClient::BlockDataViewer>,
             const std::set<Types::TxHash>&);
          const Tx& getTxByHash(const Types::TxHash&) const;

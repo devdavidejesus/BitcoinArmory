@@ -156,6 +156,12 @@ void NodeUnitTest::connectToNode(bool)
    run_.store(true, std::memory_order_relaxed);
 }
 
+void NodeUnitTest::goOffline()
+{
+   //connectToNode undoes it
+   run_.store(false, std::memory_order_relaxed);
+}
+
 bool NodeUnitTest::connected() const
 {
    return run_.load(std::memory_order_relaxed);

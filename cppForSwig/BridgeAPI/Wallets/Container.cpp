@@ -183,7 +183,12 @@ Types::Amount WalletContainer::getSpendableBalance() const
    if (chainDataMain_ == nullptr || chainDataZC_ == nullptr) {
       return 0;
    }
-   return chainDataMain_->spendableBalance + chainDataZC_->spendableBalance;
+   auto spendable =
+      chainDataMain_->spendableBalance + chainDataZC_->spendableBalance;
+   auto held = cache_->getHeldValue(
+      [this](const Types::ScrAddr& scrAddr)->bool
+      { return this->hasScrAddr(scrAddr); });
+   return Types::Amount(spendable) > held ? spendable - held : 0;
 }
 
 Types::Amount WalletContainer::getUnconfirmedBalance() const

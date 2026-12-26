@@ -8,6 +8,7 @@
 
 #include "Notifications.h"
 #include <Ledgers/LedgerEntry.h>
+#include <Utils/ArmoryErrors.h>
 #include "BDV_Notification.h"
 
 #include <capnp/message.h>
@@ -148,8 +149,30 @@ void Push::NotifHandler::pushError(const BdvError& error) const
    LOGERR << "bdv error:";
    LOGERR << "  code: " << error.errorCode;
    LOGERR << "  data: " << error.errorData.toHexStr();
-   queue_->push_back(std::make_unique<Command_PassAlong>(
-      Serialization::getErrorPacket(error)));
+   auto command = std::make_unique<Command_PassAlong>(
+      Serialization::getErrorPacket(error));
+   switch ((ArmoryErrorCodes)error.errorCode)
+   {
+      //the node may have the tx in these cases
+      case ArmoryErrorCodes::ZcBatch_Timeout:
+      case ArmoryErrorCodes::ZcBroadcast_AlreadyInChain:
+      case ArmoryErrorCodes::ZcBroadcast_AlreadyInMempool:
+      case ArmoryErrorCodes::ZcBroadcast_Pending:
+      case ArmoryErrorCodes::RPCFailure_Unknown:
+      case ArmoryErrorCodes::RPCFailure_JSON:
+         break;
+
+      case ArmoryErrorCodes::ZcBroadcast_NodeOffline:
+      case ArmoryErrorCodes::RPCFailure_Internal:
+         command->sentBeforePacket = Serialization::getErrorPacket(BdvError{
+            error.requestId, {}, error.errorData,
+            (int)ArmoryErrorCodes::ZcBatch_Timeout});
+         [[fallthrough]];
+
+      default:
+         command->refusedTx = error.errorData;
+   }
+   queue_->push_back(std::move(command));
 }
 
 ////////

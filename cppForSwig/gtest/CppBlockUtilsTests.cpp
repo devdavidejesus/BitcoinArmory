@@ -2471,6 +2471,26 @@ TEST_F(BlockUtilsBare, DISABLED_PPrintTestChain)
 class BlockUtilsBareWithZC : public ::testing::Test
 {
 protected:
+   //an unsigned tx: one input, one output
+   static BinaryData makeRawTx(const BinaryData& outHash, uint32_t outIndex,
+      const BinaryData& scrAddr, uint64_t amount)
+   {
+      auto script = BtcUtils::getP2PKHScript(scrAddr.getSliceCopy(1, 20));
+      BinaryWriter bw;
+      bw.put_uint32_t(1); //version
+      bw.put_var_int(1);
+      bw.put_BinaryData(outHash);
+      bw.put_uint32_t(outIndex);
+      bw.put_var_int(0); //no sig script
+      bw.put_uint32_t(UINT32_MAX);
+      bw.put_var_int(1);
+      bw.put_uint64_t(amount);
+      bw.put_var_int(script.getSize());
+      bw.put_BinaryData(script);
+      bw.put_uint32_t(0); //locktime
+      return bw.getData();
+   }
+
    void initBDM()
    {
       std::vector<std::string> args{
@@ -2823,6 +2843,241 @@ TEST_F(BlockUtilsBareWithZC, SpenderKnownHashes)
 
    //cleanup
    bdvPtr.reset();
+}
+
+////////
+TEST_F(BlockUtilsBareWithZC, PaidAgainFromChange)
+{
+   /*
+   The payer isn't one of our addresses, but we know of the tx that made its
+   change, since that one paid us too. Its next payment has a resolved input
+   that comes without a txio.
+   */
+   theBDMt_->start(Config::DBSettings::initMode());
+   ASSERT_EQ(theBDMt_->bdm()->waitUntilReady(5s), BDMState::Ready);
+   clients_->init();
+   auto bdvID = DBTestUtils::registerBDV(
+      clients_, Config::BitcoinSettings::getMagicBytes());
+   DBTestUtils::registerWallet(clients_, bdvID,
+      { TestChain::scrAddrC, TestChain::scrAddrE }, "wallet1", false);
+   auto bdvPtr = DBTestUtils::getBDV(clients_, bdvID);
+
+   DBTestUtils::goOnline(clients_, bdvID);
+   DBTestUtils::waitOnBDVReady(clients_, bdvID);
+
+   auto bdm = theBDMt_->bdm();
+   auto getBal = [bdm](const BinaryData& scrAddr)->uint64_t
+   { return DBTestUtils::getScrAddrBalance(scrAddr, bdm); };
+   auto countUtxos = [bdm]()->size_t
+   {
+      return DBTestUtils::getUTXOsForScrAddrs(
+         bdm, { TestChain::scrAddrE }).size();
+   };
+   auto isZc = [bdm](const BinaryData& hash)->bool
+   { return bdm->zeroConfCont()->getSnapshot()->hasHash(hash); };
+
+   ASSERT_EQ(getBal(TestChain::scrAddrC), 20 * COIN);
+   ASSERT_EQ(getBal(TestChain::scrAddrE), 30 * COIN);
+   auto utxoCount = countUtxos();
+
+   auto payerKey = Cryptography::PRNG::fortuna.generateRandom(32);
+   auto payerHash = BtcUtils::getHash160(
+      Cryptography::ECDSA::computePublicKey(payerKey, true));
+
+   //pays E, the change goes to the payer; returns the change
+   auto pay = [&](const UTXO& utxo, uint64_t val, uint64_t fee)->UTXO
+   {
+      auto feed = std::make_shared<ResolverUtils::TestResolverFeed>();
+      feed->addPrivKey(TestChain::privKeyAddrC.getRef());
+      feed->addPrivKey(payerKey, true);
+
+      Signing::Signer signer;
+      signer.addSpender(std::make_shared<Signing::ScriptSpender>(utxo));
+      signer.addRecipient(std::make_shared<Signing::Recipient_P2PKH>(
+         TestChain::scrAddrE.getSliceCopy(1, 20), val));
+
+      auto change = utxo.getAmount() - val - fee;
+      auto recipient = std::make_shared<Signing::Recipient_P2PKH>(
+         payerHash, change);
+      signer.addRecipient(recipient);
+      signer.setFeed(feed);
+      signer.sign();
+      EXPECT_TRUE(signer.verify());
+
+      DBTestUtils::ZcVector zcVec;
+      auto rawTx = signer.serializeSignedTx();
+      zcVec.push_back(rawTx, 14000000);
+      DBTestUtils::pushNewZc(theBDMt_, zcVec);
+      DBTestUtils::waitOnNewZcSignal(clients_, bdvID);
+
+      return UTXO(change, UINT32_MAX, UINT16_MAX, 1, Tx{rawTx}.getThisHash(),
+         BtcUtils::getP2PKHScript(payerHash));
+   };
+   auto mine = [&]()
+   {
+      DBTestUtils::mineNewBlock(theBDMt_, TestChain::addrA, 1);
+      DBTestUtils::waitOnNewBlockSignal(clients_, bdvID);
+   };
+
+   //our coin funds the payer
+   auto utxos = DBTestUtils::getUTXOsForScrAddrs(bdm, { TestChain::scrAddrC });
+   ASSERT_FALSE(utxos.empty());
+   ASSERT_EQ(utxos[0].amount, 10 * COIN);
+   auto change1 = pay(utxos[0], 1 * COIN, 0);
+   mine();
+   EXPECT_FALSE(isZc(change1.txHash));
+   EXPECT_EQ(getBal(TestChain::scrAddrC), 10 * COIN);
+   EXPECT_EQ(getBal(TestChain::scrAddrE), 31 * COIN);
+
+   //paid from the change, then mined
+   auto change2 = pay(change1, 2 * COIN, 0);
+   EXPECT_TRUE(isZc(change2.txHash));
+   EXPECT_EQ(getBal(TestChain::scrAddrE), 33 * COIN);
+   mine();
+   EXPECT_FALSE(isZc(change2.txHash));
+   EXPECT_EQ(getBal(TestChain::scrAddrE), 33 * COIN);
+   EXPECT_EQ(countUtxos(), utxoCount + 2);
+
+   //once more, this one is replaced before it's mined
+   auto replaced = pay(change2, 3 * COIN, 0);
+   EXPECT_EQ(getBal(TestChain::scrAddrE), 36 * COIN);
+   auto change3 = pay(change2, 3 * COIN, 10000);
+   EXPECT_FALSE(isZc(replaced.txHash));
+   EXPECT_TRUE(isZc(change3.txHash));
+   EXPECT_EQ(getBal(TestChain::scrAddrE), 36 * COIN);
+   mine();
+   EXPECT_FALSE(isZc(change3.txHash));
+   EXPECT_EQ(getBal(TestChain::scrAddrE), 36 * COIN);
+   EXPECT_EQ(getBal(TestChain::scrAddrC), 10 * COIN);
+   EXPECT_EQ(countUtxos(), utxoCount + 3);
+
+   //cleanup
+   bdvPtr.reset();
+}
+
+////////
+TEST_F(BlockUtilsBareWithZC, ReloadMempool_ReplacedZc)
+{
+   /*
+   A replaced zc has to leave the db with its replacement around: once that
+   one is mined, nothing is left to tell that the first is void. We know
+   nothing of the coin they spend.
+   */
+   Types::BdvId bdvID;
+   auto startBDM = [this, &bdvID](void)->void
+   {
+      clients_->init();
+      bdvID = DBTestUtils::registerBDV(
+         clients_, Config::BitcoinSettings::getMagicBytes());
+      DBTestUtils::registerWallet(clients_, bdvID,
+         { TestChain::scrAddrE }, "wallet1", false);
+      theBDMt_->start(Config::DBSettings::initMode());
+      ASSERT_EQ(theBDMt_->bdm()->waitUntilReady(5s), BDMState::Ready);
+      DBTestUtils::goOnline(clients_, bdvID);
+      DBTestUtils::waitOnBDVReady(clients_, bdvID);
+   };
+   auto getBal = [this](void)->uint64_t
+   {
+      return DBTestUtils::getScrAddrBalance(
+         TestChain::scrAddrE, theBDMt_->bdm());
+   };
+
+   ASSERT_NO_FATAL_FAILURE(startBDM());
+   ASSERT_EQ(getBal(), 30 * COIN);
+
+   auto outHash = Cryptography::PRNG::fortuna.generateRandom(32);
+   for (uint64_t amount : { 2, 3 }) {
+      DBTestUtils::ZcVector zcVec;
+      zcVec.push_back(makeRawTx(
+         outHash, 0, TestChain::scrAddrE, amount * COIN), 14000000);
+      DBTestUtils::pushNewZc(theBDMt_, zcVec);
+      DBTestUtils::waitOnNewZcSignal(clients_, bdvID);
+      EXPECT_EQ(getBal(), (30 + amount) * COIN);
+   }
+
+   DBTestUtils::mineNewBlock(theBDMt_, TestChain::addrA, 1);
+   DBTestUtils::waitOnNewBlockSignal(clients_, bdvID);
+   EXPECT_EQ(getBal(), 33 * COIN);
+
+   //reload the mempool from the db
+   clients_->shutdown();
+   theBDMt_->shutdown();
+   delete clients_;
+   delete theBDMt_;
+   clients_ = nullptr;
+   theBDMt_ = nullptr;
+
+   initBDM();
+   ASSERT_NO_FATAL_FAILURE(startBDM());
+   EXPECT_EQ(getBal(), 33 * COIN);
+}
+
+////////
+TEST_F(BlockUtilsBareWithZC, ParentLosesToMinedTx)
+{
+   /*
+   2 zcs with a child each. The first loses its coin to a mined tx that we
+   didn't see before: its child is void too. The second is mined, its child
+   stays.
+   */
+   theBDMt_->start(Config::DBSettings::initMode());
+   ASSERT_EQ(theBDMt_->bdm()->waitUntilReady(5s), BDMState::Ready);
+   clients_->init();
+   auto bdvID = DBTestUtils::registerBDV(
+      clients_, Config::BitcoinSettings::getMagicBytes());
+   DBTestUtils::registerWallet(clients_, bdvID,
+      { TestChain::scrAddrE }, "wallet1", false);
+   DBTestUtils::goOnline(clients_, bdvID);
+   DBTestUtils::waitOnBDVReady(clients_, bdvID);
+
+   auto bdm = theBDMt_->bdm();
+   auto getBal = [bdm](void)->uint64_t
+   { return DBTestUtils::getScrAddrBalance(TestChain::scrAddrE, bdm); };
+   ASSERT_EQ(getBal(), 30 * COIN);
+
+   //returns the tx hash
+   auto push = [&](const BinaryData& outHash, uint64_t amount,
+      unsigned blocksToMine)->BinaryData
+   {
+      auto rawTx = makeRawTx(outHash, 0, TestChain::scrAddrE, amount);
+      DBTestUtils::ZcVector zcVec;
+      zcVec.push_back(rawTx, 14000000, blocksToMine);
+      DBTestUtils::pushNewZc(theBDMt_, zcVec);
+      DBTestUtils::waitOnNewZcSignal(clients_, bdvID);
+      return BtcUtils::getHash256(rawTx);
+   };
+
+   //the outputs of the parents are spent, only those of the last ones count
+   auto coin1 = Cryptography::PRNG::fortuna.generateRandom(32);
+   auto coin2 = Cryptography::PRNG::fortuna.generateRandom(32);
+   auto child1 = push(push(coin1, 9 * COIN, 0), 8 * COIN, 5);
+   auto grandchild1 = push(child1, 7 * COIN, 5);
+   auto child2 = push(push(coin2, 6 * COIN, 0), 4 * COIN, 1);
+   EXPECT_EQ(getBal(), 41 * COIN);
+
+   //replaces the first parent in the node, we don't get to see it. A node
+   //evicts the children on its own
+   auto node = std::dynamic_pointer_cast<NodeUnitTest>(
+      Config::NetworkSettings::bitcoinNodes().first);
+   node->evictZC(child1);
+   node->evictZC(grandchild1);
+   DBTestUtils::ZcVector zcVec;
+   zcVec.push_back(makeRawTx(coin1, 0, HASH160PREFIX +
+      Cryptography::PRNG::fortuna.generateRandom(20), 9 * COIN), 14000000);
+   DBTestUtils::pushNewZc(theBDMt_, zcVec, true);
+
+   DBTestUtils::mineNewBlock(theBDMt_, TestChain::addrA, 1);
+   DBTestUtils::waitOnNewBlockSignal(clients_, bdvID);
+   auto ss = bdm->zeroConfCont()->getSnapshot();
+   EXPECT_FALSE(ss->hasHash(child1));
+   EXPECT_FALSE(ss->hasHash(grandchild1));
+   EXPECT_TRUE(ss->hasHash(child2));
+   EXPECT_EQ(getBal(), 34 * COIN);
+
+   DBTestUtils::mineNewBlock(theBDMt_, TestChain::addrA, 1);
+   DBTestUtils::waitOnNewBlockSignal(clients_, bdvID);
+   EXPECT_EQ(bdm->zeroConfCont()->getSnapshot()->getTxCount(), 0U);
+   EXPECT_EQ(getBal(), 34 * COIN);
 }
 
 ////////
@@ -3188,6 +3443,71 @@ TEST_F(BlockUtilsBareWithZCDeathTest, HaltBdv_BeforeRegistrationBatch)
          std::_Exit(2);
       }
       haltThr.join();
+      std::_Exit(0);
+   };
+   EXPECT_EXIT(body(), ::testing::ExitedWithCode(0), "");
+}
+
+////////////////////////////////////////////////////////////////////////////////
+TEST_F(BlockUtilsBareWithZCDeathTest, UnreadableNewBlock)
+{
+   /*
+   The scan of a new block fails when its data can't be read back from the
+   block file. The exception wasn't caught in the bdm thread. The clients
+   should get a fatal error, and the db should shut down cleanly. It catches
+   up on the next start if the block is fine by then. Ran as a death test so
+   a crash is reported as a failure instead of taking down the whole binary.
+   */
+   GTEST_FLAG_SET(death_test_style, "threadsafe");
+   auto body = [this]()
+   {
+      TestUtils::setBlocks({ "0", "1", "2", "3", "4" }, blk0dat_);
+      auto bdm = theBDMt_->bdm();
+      bdm->getScrAddrFilter()->pushAddressBatch(
+         std::make_shared<RegistrationBatch>(
+            std::vector<std::string>{}, std::vector{ TestChain::scrAddrB },
+            false, [](bool){}));
+      theBDMt_->start(Config::DBSettings::initMode());
+      if (bdm->waitUntilReady(10s) != BDMState::Ready) {
+         std::_Exit(2);
+      }
+
+      //keep the header, the txs are garbage
+      auto offset = std::filesystem::file_size(blk0dat_);
+      TestUtils::appendBlocks({ "5" }, blk0dat_);
+      {
+         std::fstream file{blk0dat_,
+            std::ios::in | std::ios::out | std::ios::binary};
+         file.seekp(offset + 8 + HEADER_SIZE + 1);
+         file << std::string(20, 'a');
+      }
+      DBTestUtils::triggerNewBlockNotification(theBDMt_);
+
+      std::unique_ptr<BDV_Notification> notif;
+      do {
+         notif = bdm->notificationQueue->pop_front(10s);
+      } while (notif->actionType() != BDV_Error);
+      if (!notif->fatal()) {
+         std::_Exit(3);
+      }
+      theBDMt_->shutdown();
+      bdm.reset();
+      delete clients_;
+      delete theBDMt_;
+
+      TestUtils::setBlocks({ "0", "1", "2", "3", "4", "5" }, blk0dat_);
+      initBDM();
+      theBDMt_->start(Config::DBSettings::initMode());
+      bdm = theBDMt_->bdm();
+      if (bdm->waitUntilReady(10s) != BDMState::Ready) {
+         std::_Exit(4);
+      }
+      if (DBTestUtils::getScrAddrBalance(
+         TestChain::scrAddrB, bdm) != 70 * COIN) {
+         std::_Exit(5);
+      }
+      bdm.reset();
+      theBDMt_->shutdown();
       std::_Exit(0);
    };
    EXPECT_EXIT(body(), ::testing::ExitedWithCode(0), "");

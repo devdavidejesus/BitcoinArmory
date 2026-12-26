@@ -146,6 +146,7 @@ public:
 
    //misc
    void presentZcHash(const BinaryData&);
+   void goOffline(void);
 };
 
 

@@ -149,6 +149,18 @@ void WalletManager::addUnpooledTxs(const std::vector<BinaryData>& rawTxs)
    txioCache_->addUnpooledTxs(rawTxs);
 }
 
+void WalletManager::holdCoins(const std::vector<BinaryData>& rawTxs)
+{
+   for (const auto& rawTx : rawTxs) {
+      txioCache_->holdCoins(rawTx);
+   }
+}
+
+bool WalletManager::refuseTx(const Types::TxHash& txHash, bool unsent)
+{
+   return txioCache_->refuseTx(txHash, unsent);
+}
+
 void WalletManager::fetchTxs(
    std::shared_ptr<AsyncClient::BlockDataViewer> bdvPtr,
    const std::set<Types::TxHash>& hashes)

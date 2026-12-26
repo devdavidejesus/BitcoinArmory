@@ -370,12 +370,27 @@ std::pair<TxIOCache::PurgeStatus, uint32_t> TxIOCache::update(
    dbCache_->eraseHashes(fetchedHashes);
 
    for (auto& tx : txs) {
+      releaseCoins(tx.getThisHash());
       //add fresh tx
       dbCache_->addTx(tx);
       missingTxKeys.erase(tx.getDBKey());
    }
    removeZcTxs(missingTxKeys);
    dbCache_->addHeaders(headers);
+
+   //6. a held coin spent on chain: by the tx it is held for or by another one
+   //that conflicts with it, the other coins of that tx are free either way
+   for (const auto& txio : spentTxios_) {
+      if (sentCoins_.empty()) {
+         break;
+      }
+      try {
+         const auto& tx = dbCache_->getTx(txio.second.getTxKeyOfOutput());
+         Outpoint spent{tx.getThisHash(), txio.second.getIndexOfOutput()};
+         std::erase_if(sentCoins_, [&spent](const auto& sent) {
+            return sent.second.contains(spent); });
+      } catch (const std::out_of_range&) {}
+   }
    return { PurgeStatus::NoPurge, fromHeight };
 }
 
@@ -470,6 +485,7 @@ TxIOCache::UpdateZCResult TxIOCache::updateZC(
 
          auto txs = futTxs.get();
          for (auto& tx : txs) {
+            releaseCoins(tx.getThisHash());
             dbCache_->addTx(tx);
             missingTxKeys.erase(tx.getDBKey());
          }
@@ -604,7 +620,7 @@ std::vector<UTXO> TxIOCache::getZcUTXOs(bool rbf,
 {
    ReentrantLock lock(this);
    std::vector<UTXO> result;
-   auto addTxio = [this, &result, filter](const TxIOPair& txio)
+   auto addTxio = [this, &result, filter, rbf](const TxIOPair& txio)
    {
       const auto& scrAddr = txio.getScrAddr();
       if (!filter(scrAddr)) {
@@ -626,6 +642,11 @@ std::vector<UTXO> TxIOCache::getZcUTXOs(bool rbf,
          return;
       }
       const auto& tx = *txPtr;
+
+      //a replacement spends the same coins as the tx it replaces
+      if (!rbf && isHeld({tx.getThisHash(), txio.getIndexOfOutput()})) {
+         return;
+      }
 
       auto txOut = tx.getTxOutCopy(txio.getIndexOfOutput());
       result.emplace_back(UTXO{txio.getAmount(),
@@ -703,6 +724,9 @@ std::vector<UTXO> TxIOCache::getUTXOs(
          continue;
       }
       if (!filter(txio.second.getScrAddr())) {
+         continue;
+      }
+      if (isHeld({tx.getThisHash(), txio.second.getIndexOfOutput()})) {
          continue;
       }
 
@@ -817,6 +841,73 @@ ChainData::ChainData(CacheResolveResult& data) :
       allTxKeys.insert(addrTxKeys.begin(), addrTxKeys.end());
    }
    txCount = allTxKeys.size();
+}
+
+////////
+void TxIOCache::holdCoins(const BinaryData& rawTx)
+{
+   Tx tx(rawTx);
+   ReentrantLock lock(this);
+   ++sendCounts_[tx.getThisHash()];
+   auto& coins = sentCoins_[tx.getThisHash()];
+   for (unsigned i = 0; i < tx.getNumTxIn(); i++) {
+      auto outpoint = tx.getTxInCopy(i).getOutPoint();
+      coins.emplace(outpoint.getTxHash(), outpoint.getTxOutIndex());
+   }
+}
+
+void TxIOCache::releaseCoins(const Types::TxHash& txHash)
+{
+   ReentrantLock lock(this);
+   sentCoins_.erase(txHash);
+}
+
+bool TxIOCache::refuseTx(const Types::TxHash& txHash, bool unsent)
+{
+   //unsent: it didn't get to the node this time. Returns false and keeps the
+   //coins if it was sent before, the node may have it
+   ReentrantLock lock(this);
+   auto iter = sendCounts_.find(txHash);
+   if (unsent && iter != sendCounts_.end() && iter->second > 1) {
+      return false;
+   }
+   sendCounts_.erase(txHash);
+   sentCoins_.erase(txHash);
+   return true;
+}
+
+bool TxIOCache::isHeld(const Outpoint& outpoint) const
+{
+   ReentrantLock lock(this);
+   return std::any_of(sentCoins_.begin(), sentCoins_.end(),
+      [&outpoint](const auto& sent) { return sent.second.contains(outpoint); });
+}
+
+uint64_t TxIOCache::getHeldValue(const AddressFilter& filter) const
+{
+   //mined coins only, and not those the db has a zc spender for: these are out
+   //of the spendable balance already
+   ReentrantLock lock(this);
+   if (sentCoins_.empty()) {
+      return 0;
+   }
+
+   uint64_t value = 0;
+   for (const auto& txio : unspentTxios_) {
+      auto zcIter = zcTxios_.find(txio.first);
+      if (!filter(txio.second.getScrAddr()) ||
+         (zcIter != zcTxios_.end() && zcIter->second.hasTxIn())) {
+         continue;
+      }
+
+      try {
+         const auto& tx = dbCache_->getTx(txio.second.getTxKeyOfOutput());
+         if (isHeld({tx.getThisHash(), txio.second.getIndexOfOutput()})) {
+            value += txio.second.getAmount();
+         }
+      } catch (const std::out_of_range&) {}
+   }
+   return value;
 }
 
 ////////
@@ -982,6 +1073,7 @@ void TxIOCache::fetchTxs(
    }
    dbCache_->addHeaders(headers);
    for (auto& tx : txs) {
+      releaseCoins(tx.getThisHash());
       dbCache_->addTx(tx);
    }
 }

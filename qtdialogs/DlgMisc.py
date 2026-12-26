@@ -435,10 +435,12 @@ class DlgBroadcastBlindTx(ArmoryDialog):
 
    #############################################################################
    def doBroadcast(self):
+      txList = list(self.txList)
       if self.pytx is not None:
-         self.txList.append(self.pytx)
+         txList.append(self.pytx)
 
-      self.main.broadcastTransactions(self.txList)
+      if not self.main.broadcastTransactions(txList):
+         return
       self.accept()
 
       #TODO: there should be some sort of MsgBox informing of result

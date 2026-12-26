@@ -35,6 +35,7 @@ using namespace Node::Core;
 using namespace std::chrono_literals;
 
 #define ZC_GETDATA_TIMEOUT_MS 60000
+#define ZC_LATE_TX_COUNT 100
 
 ////////////////////////////////////////////////////////////////////////////////
 // misc
@@ -283,6 +284,7 @@ std::map<Types::TxKey, std::shared_ptr<ParsedTx>> ZeroConfContainer::purge(
 
    std::map<Types::TxKey, std::shared_ptr<ParsedTx>> txsToReparse;
    std::set<Types::TxKey> keysToDelete;
+   std::set<Types::TxHash> minedHashes;
 
    //purge zc map per block
    auto resolveInvalidatedZCs =
@@ -334,6 +336,7 @@ std::map<Types::TxKey, std::shared_ptr<ParsedTx>> ZeroConfContainer::purge(
       std::map<BinaryDataRef, std::set<unsigned>> spentOutpoints;
       for (unsigned txid = 1; txid < txns.size(); txid++) {
          const auto& txn = txns[txid];
+         minedHashes.emplace(txn->getHash());
          for (unsigned iin = 0; iin < txn->txins_.size(); iin++) {
             auto txInRef = txn->getTxInRef(iin);
             BinaryRefReader brr(txInRef);
@@ -355,6 +358,15 @@ std::map<Types::TxKey, std::shared_ptr<ParsedTx>> ZeroConfContainer::purge(
       nextHashPtr = currentHeader->getNextHash();
    }
 
+   //zcs that lost a coin to a mined tx, instead of being mined themselves
+   std::set<Types::TxHash> voidHashes;
+   for (const auto& key : keysToDelete) {
+      auto txPtr = ss->getTxByKey(key);
+      if (txPtr != nullptr && !minedHashes.contains(txPtr->getTxHash())) {
+         voidHashes.emplace(txPtr->getTxHash());
+      }
+   }
+
    //drop the invalidated ZCs
    auto invalidatedZCs = dropZCs(ss, keysToDelete);
 
@@ -368,6 +380,23 @@ std::map<Types::TxKey, std::shared_ptr<ParsedTx>> ZeroConfContainer::purge(
 
    //preprocess the dropped ZCs
    preprocessZcMap(txsToReparse, db_, bd_);
+
+   //the descendants of a void zc are void too. They'd pass for zcs with an
+   //unknown parent otherwise. The map isn't in chain order, go over it until
+   //there are none left
+   size_t voidCount;
+   do {
+      voidCount = voidHashes.size();
+      for (auto& zcPair : txsToReparse) {
+         for (const auto& input : zcPair.second->inputs) {
+            if (voidHashes.contains(input.opRef.getTxHash())) {
+               zcPair.second->state = ParsedTxStatus::Invalid;
+               voidHashes.emplace(zcPair.second->getTxHash());
+               break;
+            }
+         }
+      }
+   } while (voidHashes.size() != voidCount);
    return txsToReparse;
 }
 
@@ -665,6 +694,11 @@ void ZeroConfContainer::parseNewZC(
 
    //get rid of invalid/mined zc
    dropZCs(ss, droppedZcKeys);
+
+   //the replaced zcs and their children don't come back, not even on reload
+   for (const auto& txPair : invalidatedTx) {
+      batch.keysToDelete.emplace(txPair.first);
+   }
 
    if (updateDB && batch.hasData()) {
       //post new zc for writing to db, no need to wait on it
@@ -1102,9 +1136,16 @@ void ZeroConfContainer::handleInvTx()
                SingleLock lock(&watcherMapMutex_);
                for (const auto& invEntry : invPayload->invVec) {
                   BinaryDataRef bdRef(invEntry.hash, sizeof(invEntry.hash));
+                  auto lateTx = popLateTx(bdRef);
                   auto iter = watcherMap_.find(bdRef);
-                  if (iter == watcherMap_.end() ||
-                     iter->second->inved ||
+                  if (iter == watcherMap_.end()) {
+                     if (lateTx != nullptr) {
+                        parseLateTx(bdRef, std::move(lateTx));
+                     }
+                     continue;
+                  }
+
+                  if (iter->second->inved ||
                      iter->second->ignoreWatcherNodeInv) {
                      continue;
                   }
@@ -1314,6 +1355,41 @@ void ZeroConfContainer::processPayloadTx(
 }
 
 ////////
+std::shared_ptr<BinaryData> ZeroConfContainer::popLateTx(
+   const Types::TxHash& hash)
+{
+   //call this under watcherMapMutex_
+   auto iter = std::find_if(lateTxs_.begin(), lateTxs_.end(),
+      [&hash](const auto& late) { return late.first == hash; });
+   if (iter == lateTxs_.end()) {
+      return nullptr;
+   }
+   auto rawTx = std::move(iter->second);
+   lateTxs_.erase(iter);
+   return rawTx;
+}
+
+////////
+void ZeroConfContainer::parseLateTx(
+   const Types::TxHash& hash, std::shared_ptr<BinaryData> rawTx)
+{
+   /*
+   The node announced a tx whose broadcast timed out. We have its body, set it
+   in a batch of its own. It doesn't go through the matcher thread, which can
+   still have the hash of the timed out batch.
+   */
+   auto batch = actionQueue_->initiateZcBatch(
+      {hash}, ZC_GETDATA_TIMEOUT_MS, {}, false, {});
+
+   auto payloadTx = std::make_shared<ProcessPayloadTxPacket>(hash);
+   payloadTx->rawTx = std::move(rawTx);
+   payloadTx->batchCtr = batch->counter;
+   payloadTx->batchProm = batch->isReadyPromise;
+   payloadTx->pTx = batch->zcMap.begin()->second;
+   zcPreprocessQueue_->push_back(std::move(payloadTx));
+}
+
+////////
 void ZeroConfContainer::broadcastZC(
    const std::vector<BinaryDataRef>& rawZcVec, uint32_t timeout_ms,
    const ZcBroadcastCallback& cbk, Types::BdvId bdvID)
@@ -1353,11 +1429,13 @@ void ZeroConfContainer::broadcastZC(
    }
 
    //sets up & queues the zc batch for us
-   if (actionQueue_->initiateZcBatch(
-      zcPacket->hashes, timeout_ms, cbk, true, bdvID) == nullptr) {
+   auto batch = actionQueue_->initiateZcBatch(
+      zcPacket->hashes, timeout_ms, cbk, true, bdvID);
+   if (batch == nullptr) {
       //return if no batch was created
       return;
    }
+   zcPacket->batchProm = batch->isReadyPromise;
 
    //push each zc on the process queue
    zcPreprocessQueue_->push_back(zcPacket);
@@ -1436,9 +1514,11 @@ void ZeroConfContainer::pushZcPacketThroughP2P(ZcBroadcastPacket& packet)
    if (!networkNode_->connected()) {
       LOGWARN << "node is offline, cannot broadcast";
 
-      //TODO: report node down errors to batch
-      /*packet.errorCallback_(
-         move(*packet.rawZc_), ZCBroadcastStatus_P2P_NodeDown);*/
+      try {
+         packet.batchProm->set_value(ArmoryErrorCodes::ZcBroadcast_NodeOffline);
+      } catch (const std::future_error&) {
+         LOGWARN << "batch promise already set";
+      }
       return;
    }
 
@@ -1581,6 +1661,16 @@ BatchTxMap ZeroConfContainer::getBatchTxMap(
             LOGERR << "missing watcher entry, this should not happen!";
             LOGERR << "skipping this timed out batch, this needs reported to a dev";
             throw ZcBatchError();
+         }
+
+         if (batchResult == ArmoryErrorCodes::ZcBatch_Timeout &&
+            !iter->second->inved && !ss->hasHash(iter->first)) {
+            //the node takes its time to announce a tx, keep an eye out for it
+            popLateTx(iter->first);
+            lateTxs_.emplace_back(iter->first, iter->second->rawTxPtr);
+            if (lateTxs_.size() > ZC_LATE_TX_COUNT) {
+               lateTxs_.pop_front();
+            }
          }
 
          //save watcher object in the batch, mostly to carry the extra

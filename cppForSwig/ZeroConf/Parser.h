@@ -193,6 +193,7 @@ namespace Armory
       {
          std::vector<std::shared_ptr<BinaryData>> zcVec;
          std::vector<Types::TxHash> hashes;
+         std::shared_ptr<std::promise<ArmoryErrorCodes>> batchProm;
 
          ZcBroadcastPacket(void);
       };
@@ -348,6 +349,11 @@ namespace Armory
          std::map<Types::TxHash, std::shared_ptr<WatcherTxBody>> watcherMap_;
          ArmoryMutex watcherMapMutex_;
 
+         //P2P broadcasts that timed out, the node can still announce them.
+         //The last ones only, under watcherMapMutex_ too
+         std::deque<
+            std::pair<Types::TxHash, std::shared_ptr<BinaryData>>> lateTxs_;
+
          unsigned mergeCount_ = 0;
 
       private:
@@ -397,6 +403,8 @@ namespace Armory
          void updateZCinDB(void);
          void updateZCinDB(ZcUpdateBatch);
          void handleInvTx(void);
+         void parseLateTx(const Types::TxHash&, std::shared_ptr<BinaryData>);
+         std::shared_ptr<BinaryData> popLateTx(const Types::TxHash&);
 
          BatchTxMap getBatchTxMap(
             std::shared_ptr<ZeroConfBatch>,

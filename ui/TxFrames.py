@@ -1051,9 +1051,10 @@ class SendBitcoinsFrame(ArmoryFrame):
                      if success:
                         finalTx = ustx.getSignedPyTx()
 
+                        if not self.main.broadcastTransaction(finalTx):
+                           return
                         if len(commentStr) > 0:
                            self.wlt.setComment(finalTx.getHash(), commentStr)
-                        self.main.broadcastTransaction(finalTx)
 
                         if self.sendCallback:
                            self.sendCallback()

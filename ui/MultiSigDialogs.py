@@ -3119,7 +3119,8 @@ class DlgMultiSpendReview(ArmoryDialog):
          finalTx = self.ustx.getSignedPyTx(doVerifySigs=False)
 
 
-      self.main.broadcastTransaction(finalTx)
+      if not self.main.broadcastTransaction(finalTx):
+         return
       try:
          self.parent.tabbedDisplay.setCurrentIndex(2)
       except:

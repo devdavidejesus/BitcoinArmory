@@ -741,6 +741,12 @@ void CppBridge::runNotificationProcessingThread()
                if (passAlongPtr == nullptr || passAlongPtr->packet.empty()) {
                   throw std::runtime_error("invalid passAlong command");
                }
+               if (!passAlongPtr->refusedTx.empty() &&
+                  !wltManager_->refuseTx(passAlongPtr->refusedTx,
+                     !passAlongPtr->sentBeforePacket.empty())) {
+                  writeToClient(passAlongPtr->sentBeforePacket);
+                  break;
+               }
                writeToClient(passAlongPtr->packet);
                break;
             }
@@ -3526,6 +3532,7 @@ void CppBridge::broadcastTxs(const std::vector<BinaryData>& rawTxVec, bool isRPC
 
    //cached as unpooled until the db reports them
    addUnpooledTxs(rawTxVec);
+   wltManager_->holdCoins(rawTxVec);
    if (!isRPC) {
       bdvPtr->broadcastZC(rawTxVec);
    } else {

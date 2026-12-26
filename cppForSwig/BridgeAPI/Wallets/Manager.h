@@ -124,6 +124,8 @@ namespace Armory
          bool updateStateFromDB(std::unique_ptr<Notifications::Push::Payload>);
          std::shared_ptr<const TxIOCache> txioCache(void) const;
          void addUnpooledTxs(const std::vector<BinaryData>&);
+         void holdCoins(const std::vector<BinaryData>&);
+         bool refuseTx(const Types::TxHash&, bool);
          void fetchTxs(std::shared_ptr<AsyncClient::BlockDataViewer>,
             const std::set<Types::TxHash>&);
 

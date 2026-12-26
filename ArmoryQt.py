@@ -35,6 +35,7 @@ initQAppColors(QAPP)
 
 from armorycolors import Colors, htmlColor
 from armoryengine.ArmoryUtils import HMAC256, IS_TEST_NETWORK, NETWORK_NAME, \
+   UINT32_MAX, \
    OS_LINUX, OS_MACOSX, OS_WINDOWS, AllowAsync, USE_TESTNET, USE_REGTEST, \
    CLI_OPTIONS, getVersionString, BTCARMORY_VERSION, \
    LOGINFO, LOGWARN, LOGDEBUG, LOGEXCEPT, LOGERROR, INTERNET_STATUS, \
@@ -49,7 +50,7 @@ from armoryengine.ArmoryUtils import HMAC256, IS_TEST_NETWORK, NETWORK_NAME, \
    SCRADDR_P2WPKH_BYTE, SCRADDR_P2WSH_BYTE, BLOCKCHAINS, MAGIC_BYTES
 from armoryengine.Settings import TheSettings
 from armoryengine.AddressUtils import Hash160ToScrAddr, hash160_to_addrStr, \
-   addrStr_to_hash160, scrAddr_to_script, LOGRAWDATA
+   addrStr_to_hash160, scrAddr_to_script, LOGRAWDATA, script_to_scrAddr
 
 from armoryengine.CppBridge import TheBridge, BridgeDirInUseError
 from armoryengine.UserAddressUtils import getScriptForUserStringImpl, \
@@ -2320,15 +2321,69 @@ class ArmoryMainWindow(QtWidgets.QMainWindow):
       self.doTheSystemTrayThing()
 
    #############################################################################
+   def confirmSend(self, pytxs):
+      """
+      Call this before broadcasting. Asks the user if a tx that ArmoryDB
+      doesn't have yet pays one of the recipients already, returns False if
+      they chose not to send these.
+      """
+      sending = {tx.getHash(): tx for tx in pytxs}
+      sent = {tx.getHash(): tx for tx in self.broadcasting.values()
+         if tx.getHash() not in sending}
+      for txHash, bridgeTx in getTxsByHash(list(sent)).items():
+         if bridgeTx.timestamp != UINT32_MAX:
+            del sent[txHash]
+
+      def scripts(tx):
+         return {txout.binScript for txout in tx.outputs}
+      def coins(tx):
+         return {txin.outpoint.serialize() for txin in tx.inputs}
+
+      #two txs that spend the same coin can't both go through
+      paidAgain = set()
+      for tx in pytxs:
+         for sentTx in sent.values():
+            if not coins(tx) & coins(sentTx):
+               paidAgain |= scripts(tx) & scripts(sentTx)
+
+      #our own addresses don't count, change goes there
+      if any(self.getWalletForAddrHash(script_to_scrAddr(script)) is None
+         for script in paidAgain):
+         reply = QtWidgets.QMessageBox.question(self,
+            self.tr('Pay Again?'), self.tr(
+            'You already sent a transaction to this recipient, and your '
+            'node has not confirmed having it yet. It can still go through: '
+            'if you send this one too, you may pay twice.'
+            '<br><br>'
+            'Send it anyway?'),
+            QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No,
+            QtWidgets.QMessageBox.No)
+         if reply != QtWidgets.QMessageBox.Yes:
+            return False
+
+      for txHash, tx in sending.items():
+         self.broadcasting[binary_to_hex(txHash)] = tx
+      return True
+
+   #############################################################################
    def broadcastTransaction(self, pytx, dryRun=False):
+      """
+      Returns False if the user chose not to send it
+      """
       if dryRun:
          #DlgDispTxInfo(pytx, None, self, self).exec_()
-         return
+         return True
       else:
-         self.broadcastTransactions([pytx])
+         return self.broadcastTransactions([pytx])
 
    #############################################################################
    def broadcastTransactions(self, pytxList):
+      """
+      Returns False if the user chose not to send them
+      """
+      if not self.confirmSend(pytxList):
+         return False
+
       #through the node's RPC when it is available, P2P otherwise
       viaRPC = self.nodeStatus is not None and self.nodeStatus.rpc == 'online'
 
@@ -2339,11 +2394,9 @@ class ArmoryMainWindow(QtWidgets.QMainWindow):
          LOGPPRINT(pytx, logging.INFO)
          newTxHash = binary_to_hex(pytx.getHash())
          LOGINFO('Sending Tx, %s, via %s', newTxHash, 'RPC' if viaRPC else 'P2P')
-
-         #zcBroadcastError looks for the tx here
-         self.broadcasting[newTxHash] = pytx
          rawTxList.append(rawTxData)
       TheBridge.service.broadcastTx(rawTxList, viaRPC=viaRPC)
+      return True
 
    #############################################################################
    def zcBroadcastError(self, txHash, errCode, errMsg):
@@ -2351,6 +2404,8 @@ class ArmoryMainWindow(QtWidgets.QMainWindow):
       ALREADY_IN_CHAIN = -27
       ALREADY_IN_MEMPOOL = 30001
       TIMED_OUT = 30000
+      NODE_OFFLINE = 30003
+      RPC_NO_ANSWER = (40000, 40001)
       reasons = {
          -26: self.tr('rejected by the node (failed verification)'),
          -25: self.tr('rejected by the node'),
@@ -2360,11 +2415,15 @@ class ArmoryMainWindow(QtWidgets.QMainWindow):
       }
 
       txHashHex = binary_to_hex(txHash)
-      pytx = self.broadcasting.pop(txHashHex, None)
+      pytx = self.broadcasting.get(txHashHex)
       if pytx is None:
          LOGWARN('Broadcast error %d for a tx this session did not send: %s, %s' %
             (errCode, txHashHex, errMsg))
          return
+
+      if errCode != TIMED_OUT and errCode not in RPC_NO_ANSWER:
+         #it won't go through, or it did already
+         del self.broadcasting[txHashHex]
 
       if errCode == ALREADY_IN_MEMPOOL:
          LOGINFO('Tx %s is already in the mempool' % txHashHex)
@@ -2392,7 +2451,13 @@ class ArmoryMainWindow(QtWidgets.QMainWindow):
       blkexplURL       = BLOCKEXPLORE_URL_TX % searchstr
       blkexplURL_short = BLOCKEXPLORE_URL_TX % searchstr[:20]
 
-      if errCode != TIMED_OUT:
+      if errCode == NODE_OFFLINE:
+         QtWidgets.QMessageBox.warning(self,
+            self.tr('Transaction Not Sent'), self.tr(
+            'Your node is offline, the transaction was not sent. Its coins '
+            'can be used again. Send it once Armory is connected to your '
+            'node.'), QtWidgets.QMessageBox.Ok)
+      elif errCode != TIMED_OUT:
          feeHint = ''
          if errCode in (-26, 66):
             feeHint = self.tr('If the transaction did fail, it is likely '
@@ -2422,16 +2487,25 @@ class ArmoryMainWindow(QtWidgets.QMainWindow):
       else:
          #only P2P broadcasts time out: Armory uses the node's RPC whenever it
          #is available
-         QtWidgets.QMessageBox.warning(self, self.tr('Transaction Not Accepted'), self.tr(
-            'The transaction that you just attempted to broadcast has timed out: '
-            'your node did not relay it back. It may still have gone through, '
-            'you can check with this direct link to %s: '
+         QtWidgets.QMessageBox.warning(self,
+            self.tr('Transaction Sent, Waiting On Your Node'), self.tr(
+            'The transaction was sent, but your node has not confirmed having '
+            'it yet. <b>Do not send it again, you could pay twice.</b> It will '
+            'show up in Armory when your node announces it, or when it is '
+            'mined. Its coins are set aside until then.'
+            '<br><br>'
+            'You can check on it with this direct link to %s: '
             '<br><br>'
             '<a href="%s">%s...</a>'
             '<br><br>'
+            'If it does not show up in Armory after a few hours, look for it with '
+            'that link and in your node. Only if neither has it, restart '
+            'Armory to use these coins again: from then on, Armory does not '
+            'know of this transaction and cannot warn you about paying twice.'
+            '<br><br>'
             'Armory broadcasts through the RPC interface of your node when it is '
-            'available, which gives the reason a transaction is refused. It is '
-            'recommended that you enable the RPC and try again.'
+            'available, which tells right away if a transaction is refused. It '
+            'is recommended that you enable it.'
             % (BLOCKEXPLORE_NAME, blkexplURL, blkexplURL_short)),
             QtWidgets.QMessageBox.Ok)
 
@@ -4151,6 +4225,10 @@ class ArmoryMainWindow(QtWidgets.QMainWindow):
       elif which == 'zeroConfs' and not CLI_OPTIONS.ignoreZC:
          #A zero conf Tx conerns one of the address Armory is tracking, pull the
          #updated ledgers from the BDM and create the related notifications.
+
+         for le in notifProto.zeroConfs.ledgers:
+            #the node has it
+            self.broadcasting.pop(binary_to_hex(bytes(le.txHash)), None)
 
          try:
             self.wallets.updateBalanceAndCount()

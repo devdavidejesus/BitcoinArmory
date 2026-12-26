@@ -507,7 +507,8 @@ class SignBroadcastOfflineTxFrame(ArmoryFrame):
          doIt = dlg.exec_()
 
       if doIt:
-         self.main.broadcastTransaction(finalTx)
+         if not self.main.broadcastTransaction(finalTx):
+            return
          if self.fileLoaded and os.path.exists(self.fileLoaded):
             try:
                # pcs = self.fileLoaded.split('.')

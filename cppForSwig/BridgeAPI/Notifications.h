@@ -98,6 +98,14 @@ namespace Armory
             struct Command_PassAlong : public Payload
             {
                BinaryData packet;
+
+               //a tx that wasn't broadcast, its coins can be spent again
+               Types::TxHash refusedTx;
+
+               //set if refusedTx didn't get to the node: what to pass along
+               //instead if it was sent before, the node may have it from then
+               BinaryData sentBeforePacket;
+
                Command_PassAlong(BinaryData);
             };
 
