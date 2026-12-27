@@ -17,10 +17,10 @@
 #
 # Tests that match a pattern in ci/known_failures.txt are left out of that
 # run, then run on their own (KNOWN_TIME_LIMIT seconds each, default 900):
-# they are reported, and don't fail the job unless AddressSanitizer reports an
-# error in them. A pattern followed by @linux, @macos or @windows applies only
-# there. When it runs every suite, it also notes the patterns that match no
-# test.
+# they are reported, and don't fail the job as long as they only fail a check.
+# A crash, a hang or an AddressSanitizer error counts as for any other test.
+# A pattern followed by @linux, @macos or @windows applies only there. When it
+# runs every suite, a pattern that matches no test fails the job too.
 #
 # The logs and summary.txt go in TEST_LOG_DIR. On GitHub, the job summary gets
 # the result of each suite and the log of each failed test.
@@ -32,6 +32,7 @@ shift
 limit="${TEST_TIME_LIMIT:-3600}"
 known_limit="${KNOWN_TIME_LIMIT:-900}"
 stall_limit="${STALL_TIME_LIMIT:-900}"
+list_limit="${LIST_TIME_LIMIT:-120}"
 max_runs=10
 max_alone=10
 logs="${TEST_LOG_DIR:-${dir}/ci-logs}"
@@ -104,6 +105,11 @@ to_summary() { # stdin to the job summary, which takes 1 MB at most
 gtest_names() { # <gtest tag> <log>
   LC_ALL=C tr -d '\r' < "$2" | LC_ALL=C grep -aoE "\\[ *$1 *\\] [^ ,]+\\.[^ ,]+" |
     sed 's/^.*\] //'
+}
+# gtest got to the end, whatever the tests gave
+got_to_the_end() { # <log>
+  LC_ALL=C tr -d '\r' < "$1" |
+    LC_ALL=C grep -aE '^\[==========\] [0-9]+ tests? from .* ran\.' > /dev/null
 }
 # the last lines a test wrote, up to the next one
 test_log() { # <test> <log>
@@ -207,10 +213,12 @@ for suite in "${suites[@]}"; do
       echo "${test}|${log}|failed" >> "${bad}"
     done
 
-    if LC_ALL=C tr -d '\r' < "${log}" | LC_ALL=C grep -aE '^\[==========\] [0-9]+ tests? from .* ran\.' > /dev/null; then
-      # it got to the end
+    if got_to_the_end "${log}"; then
       if [[ ${rc} -ne 0 && -z "${fails}" ]]; then
         other+=("$(how_it_ended) after the last test")
+      elif [[ -z "${fails}" ]] && LC_ALL=C grep -a 'ERROR: AddressSanitizer' "${log}" > /dev/null; then
+        # in a process the test started: the test can pass all the same
+        other+=("AddressSanitizer error, see ${log##*/}")
       fi
       break
     fi
@@ -281,27 +289,45 @@ for suite in "${suites[@]}"; do
 
   # the known failures that are in this suite, on their own
   for pattern in ${known[@]+"${known[@]}"}; do
-    list="$(cd "${dir}" && HOME=/nonexistent perl -e 'alarm shift @ARGV; exec @ARGV or exit 127' \
-      120 "./${suite}" --gtest_filter="${pattern}" --gtest_list_tests 2>/dev/null)"
-    if [[ $? -eq 142 ]]; then
-      failed=1
-      report "  known failure ${pattern}: listing the tests timed out (counted)"
-      matched+="${pattern}:"
-      continue
-    fi
-    listed="$(printf '%s\n' "${list}" | grep -c '^  ')"
-    [[ "${listed}" -gt 0 ]] || continue
-    matched+="${pattern}:"
     klog="${logs}/${suite}-known-${pattern//[^A-Za-z0-9_]/_}.log"
-    run_suite "${suite}" "${klog}" "${known_limit}" "${pattern}"
-    if grep -aq 'ERROR: AddressSanitizer' "${klog}"; then
-      # a memory error is never the known failure
-      failed=1
-      what="AddressSanitizer error, see the log (counted)"
-    elif [[ ${rc} -eq 0 ]] && grep -aqE '^\[  PASSED  \] [1-9]' "${klog}"; then
-      what="passed this time"
+    counted=1
+    list="$(cd "${dir}" && HOME=/nonexistent perl -e 'alarm shift @ARGV; exec @ARGV or exit 127' \
+      "${list_limit}" "./${suite}" --gtest_filter="${pattern}" --gtest_list_tests 2> "${klog}")"
+    rc=$?
+    ended=""
+    [[ ${rc} -ne 142 ]] || ended="time limit of ${list_limit}s reached"
+    if [[ ${rc} -ne 0 ]]; then
+      # not knowing whether the test is in there isn't the same as it not being
+      what="listing the tests failed, $(how_it_ended)"
+    elif ! printf '%s\n' "${list}" | grep '^  ' > /dev/null; then
+      rm -f "${klog}"
+      continue
     else
-      what="failed, $(how_it_ended) (not counted)"
+      run_suite "${suite}" "${klog}" "${known_limit}" "${pattern}"
+      if LC_ALL=C grep -a 'ERROR: AddressSanitizer' "${klog}" > /dev/null; then
+        # a memory error is never the known failure
+        what="AddressSanitizer error"
+      elif ! got_to_the_end "${klog}"; then
+        what="$(how_it_ended) before the end"
+      elif [[ ${rc} -eq 0 && -n "$(gtest_names OK "${klog}")" ]]; then
+        what="passed this time"
+        counted=0
+      elif [[ ${rc} -eq 0 && -n "$(gtest_names SKIPPED "${klog}")" ]]; then
+        what="skipped"
+        counted=0
+      elif [[ ${rc} -eq 1 && -n "$(gtest_names FAILED "${klog}")" ]]; then
+        # 1 is what gtest gives when a check failed
+        what="failed (not counted)"
+        counted=0
+      else
+        what="$(how_it_ended) after the last test"
+      fi
+    fi
+    matched+="${pattern}:"
+    if [[ ${counted} -eq 1 ]]; then
+      failed=1
+      what="FAILED, ${what}, see ${klog##*/}"
+      [[ -z "${GITHUB_ACTIONS:-}" ]] || echo "::error title=${suite}::${pattern}: ${what}"
     fi
     report "  known failure ${pattern}: ${what}"
     echo "  - known failure \`${pattern}\`: ${what}" | to_summary
@@ -309,10 +335,14 @@ for suite in "${suites[@]}"; do
 done
 rm -f "${logs}/.bad"
 
-# a pattern that matches no test is usually left over after a rename
+# a pattern that matches no test is usually left over after a rename, or the
+# listing came out empty: either way nobody knows how that test does
 if [[ ${all_suites} -eq 1 ]]; then
   for pattern in ${known[@]+"${known[@]}"}; do
-    [[ "${matched}" == *":${pattern}:"* ]] || report "note: no test matches the known failure ${pattern}"
+    [[ "${matched}" == *":${pattern}:"* ]] && continue
+    failed=1
+    report "known failure ${pattern}: FAILED, no test matches it"
+    echo "- :x: known failure \`${pattern}\`: no test matches it" | to_summary
   done
 fi
 

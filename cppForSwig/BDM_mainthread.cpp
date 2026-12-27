@@ -129,7 +129,7 @@ void BlockDataManagerThread::run()
       }
    };
 
-   //tell the clients the db can't start, this shuts it down too
+   //tell the clients the db can't go on, this shuts it down too
    auto reportError = [this, queue=bdm->notificationQueue](
       const std::string& errStr)
    {
@@ -313,15 +313,11 @@ void BlockDataManagerThread::run()
             } catch (const Threading::StopBlockingLoop&) {
                bdmStep = Sequence::EXIT;
             } catch (const std::exception& e) {
-               //tell the clients, this shuts down the db too. Stay in this
-               //state until then, shutdown() needs the run flag
-               auto errStr = std::format(
+               //the next block would fail on this one too, stop here
+               reportError(std::format(
                   "failed to process new blocks: {}. Restart to try again",
-                  e.what());
-               LOGERR << errStr;
-               bdm->notificationQueue->push_back(
-                  std::make_unique<BDV_Notification_Error>(BDV_NOTIF_BROADCAST,
-                     BDM_FATAL_ERROR_CODE, BinaryData{}, errStr));
+                  e.what()));
+               bdmStep = Sequence::EXIT;
             }
             break;
          }

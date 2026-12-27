@@ -1,0 +1,31 @@
+name: CI (macOS Intel)
+
+# The same build and tests as ci.yml, on macOS Intel. Started by hand, since
+# GitHub's macOS runners can be short of capacity: a job that finds none is
+# cancelled without having run.
+#
+# workflow_dispatch only works once this file is on the default branch. Until
+# then, point the branch ci/macos-intel at the commit to test and push it:
+# nothing else runs on that branch.
+
+on:
+  push:
+    branches:
+      - ci/macos-intel
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-test:
+    name: macOS, Intel
+    uses: ./.github/workflows/build-test.yml
+    with:
+      os: macos-15-intel
+      cc: clang
+      cxx: clang++

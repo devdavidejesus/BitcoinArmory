@@ -1,12 +1,11 @@
 name: CI
 
 # Builds ArmoryDB, CppBridge and the unit tests, and runs the gtest suites on
-# Linux (gcc, clang, and clang with ASan) and on macOS (Intel), through
-# build-test.yml. Apple Silicon runs in ci-apple-silicon.yml, apart, since
-# GitHub's macOS arm64 runners can be short of capacity and a job that never
-# gets a runner would fail this one. Tests listed in ci/known_failures.txt run
-# apart and don't fail the job, unless AddressSanitizer reports an error in
-# them.
+# Linux (gcc, clang, and clang with ASan), through build-test.yml. macOS runs
+# in ci-apple-silicon.yml and ci-macos-intel.yml, apart, since GitHub's macOS
+# runners can be short of capacity and a job that never gets a runner would
+# fail this one. Tests listed in ci/known_failures.txt run apart, and don't
+# fail the job as long as they only fail a check.
 
 on:
   push:
@@ -61,11 +60,6 @@ jobs:
             cc: clang
             cxx: clang++
             sanitizers: true
-          - name: macOS, Intel
-            os: macos-15-intel
-            cc: clang
-            cxx: clang++
-            sanitizers: false
     uses: ./.github/workflows/build-test.yml
     with:
       os: ${{ matrix.os }}

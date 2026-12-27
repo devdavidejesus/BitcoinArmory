@@ -3454,14 +3454,15 @@ TEST_F(BlockUtilsBareWithZCDeathTest, UnreadableNewBlock)
    /*
    The scan of a new block fails when its data can't be read back from the
    block file. The exception wasn't caught in the bdm thread. The clients
-   should get a fatal error, and the db should shut down cleanly. It catches
-   up on the next start if the block is fine by then. Ran as a death test so
-   a crash is reported as a failure instead of taking down the whole binary.
+   should get a fatal error, only once, and the db should shut down cleanly
+   and say that it failed. It catches up on the next start if the block is
+   fine by then. Ran as a death test so a crash is reported as a failure
+   instead of taking down the whole binary.
    */
    GTEST_FLAG_SET(death_test_style, "threadsafe");
    auto body = [this]()
    {
-      TestUtils::setBlocks({ "0", "1", "2", "3", "4" }, blk0dat_);
+      TestUtils::setBlocks({ "0", "1", "2", "3" }, blk0dat_);
       auto bdm = theBDMt_->bdm();
       bdm->getScrAddrFilter()->pushAddressBatch(
          std::make_shared<RegistrationBatch>(
@@ -3474,7 +3475,7 @@ TEST_F(BlockUtilsBareWithZCDeathTest, UnreadableNewBlock)
 
       //keep the header, the txs are garbage
       auto offset = std::filesystem::file_size(blk0dat_);
-      TestUtils::appendBlocks({ "5" }, blk0dat_);
+      TestUtils::appendBlocks({ "4" }, blk0dat_);
       {
          std::fstream file{blk0dat_,
             std::ios::in | std::ios::out | std::ios::binary};
@@ -3490,7 +3491,20 @@ TEST_F(BlockUtilsBareWithZCDeathTest, UnreadableNewBlock)
       if (!notif->fatal()) {
          std::_Exit(3);
       }
+
+      //another block comes in before the db is down
+      TestUtils::appendBlocks({ "5" }, blk0dat_);
+      DBTestUtils::triggerNewBlockNotification(theBDMt_);
+      std::this_thread::sleep_for(500ms);
+      for (const auto& other : bdm->notificationQueue->pop_all()) {
+         if (other->actionType() == BDV_Error) {
+            std::_Exit(6);
+         }
+      }
       theBDMt_->shutdown();
+      if (!theBDMt_->failed()) {
+         std::_Exit(7);
+      }
       bdm.reset();
       delete clients_;
       delete theBDMt_;

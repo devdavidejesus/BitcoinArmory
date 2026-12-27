@@ -1,7 +1,8 @@
 name: Build and test
 
 # Builds ArmoryDB, CppBridge and the unit tests on one runner and runs the
-# gtest suites with ci/run_tests.sh. Called by ci.yml and ci-apple-silicon.yml.
+# gtest suites with ci/run_tests.sh. Called by ci.yml, ci-apple-silicon.yml and
+# ci-macos-intel.yml.
 
 on:
   workflow_call:
